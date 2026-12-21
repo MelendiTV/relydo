@@ -977,11 +977,13 @@ export async function GET(
         release_due_at,
         released_at
       `)
+      .is("released_at", null)
       .not("release_due_at", "is", null)
       .lte("release_due_at", ahora)
       .order("release_due_at", {
         ascending: true,
       })
+      .order("id", { ascending: true })
       .limit(50);
 
     if (duePaymentsError) {
