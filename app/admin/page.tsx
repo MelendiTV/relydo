@@ -320,187 +320,59 @@ export default function AdminHomePage() {
     setError("");
 
     try {
+      const exact = { count: "exact", head: true } as const;
+      const providers = () => supabase.from(adminProviderProfileSource(role)).select("user_id", exact);
+      const orders = () => supabase.from("service_requests").select("id", exact);
+      const claims = () => supabase.from("job_claims").select("id", exact);
+
+      function checked(result: { count: number | null; error: unknown }): number {
+        const { count, error } = result;
+        if (error || count === null || !Number.isSafeInteger(count) || count < 0) {
+          throw new Error(T("No se pudo confirmar el recuento completo.", "Could not verify the full count."));
+        }
+        return count;
+      }
+
       const [
-        usuariosResult,
-        profesionalesResult,
-        ordenesResult,
-        reclamosResult,
-      ] = await Promise.all([
-        supabase
-          .from("profiles")
-          .select(
-            "id, role",
-            {
-              count: "exact",
-            }
-          ),
-
-        supabase
-          .from(
-            adminProviderProfileSource(role)
-          )
-          .select(`
-            user_id,
-            verification_status,
-            verified,
-            active
-          `),
-
-        supabase
-          .from(
-            "service_requests"
-          )
-          .select(`
-            id,
-            status
-          `)
-          .limit(5000),
-
-        supabase
-          .from("job_claims")
-          .select(`
-            id,
-            status
-          `)
-          .limit(2000),
-      ]);
-
-      if (
-        usuariosResult.error
-      ) {
-        throw new Error(
-          `${T("Usuarios", "Users")}: ${usuariosResult.error.message}`
-        );
-      }
-
-      if (
-        profesionalesResult.error
-      ) {
-        throw new Error(
-          `${T("Profesionales", "Professionals")}: ${profesionalesResult.error.message}`
-        );
-      }
-
-      if (
-        ordenesResult.error
-      ) {
-        throw new Error(
-          `${T("Órdenes", "Orders")}: ${ordenesResult.error.message}`
-        );
-      }
-
-      if (
-        reclamosResult.error
-      ) {
-        throw new Error(
-          `${T("Reclamos", "Claims")}: ${reclamosResult.error.message}`
-        );
-      }
-
-      const profesionales =
-        profesionalesResult.data ||
-        [];
-
-      const ordenes =
-        ordenesResult.data ||
-        [];
-
-      const reclamos =
-        reclamosResult.data ||
-        [];
-
-      const profesionalesPendientes =
-        profesionales.filter(
-          (provider) =>
-            provider.verification_status ===
-            "pending"
-        ).length;
-
-      const profesionalesAprobados =
-        profesionales.filter(
-          (provider) =>
-            provider.verified ===
-              true &&
-            provider.active ===
-              true
-        ).length;
-
-      const profesionalesSuspendidos =
-        profesionales.filter(
-          (provider) =>
-            provider.verified ===
-              true &&
-            provider.active !==
-              true
-        ).length;
-
-      const ordenesAbiertas =
-        ordenes.filter(
-          (orden) =>
-            orden.status ===
-            "open"
-        ).length;
-
-      const ordenesActivas =
-        ordenes.filter(
-          (orden) =>
-            orden.status ===
-            "in_progress"
-        ).length;
-
-      const ordenesCompletadas =
-        ordenes.filter(
-          (orden) =>
-            orden.status ===
-            "completed"
-        ).length;
-
-      const reclamosAbiertos =
-        reclamos.filter(
-          (reclamo) =>
-            reclamo.status ===
-            "open"
-        ).length;
-
-      const reclamosRevision =
-        reclamos.filter(
-          (reclamo) =>
-            reclamo.status ===
-            "reviewing"
-        ).length;
+        totalUsuarios,
+        totalProfesionales,
+        profesionalesPendientes,
+        profesionalesAprobados,
+        profesionalesSuspendidos,
+        totalOrdenes,
+        ordenesAbiertas,
+        ordenesActivas,
+        ordenesCompletadas,
+        reclamosAbiertos,
+        reclamosRevision,
+      ] = (await Promise.all([
+        supabase.from("profiles").select("id", exact),
+        providers(),
+        providers().eq("verification_status", "pending"),
+        providers().eq("verified", true).is("active", true),
+        // Preserve active !== true, including NULL.
+        providers().eq("verified", true).not("active", "is", true),
+        orders(),
+        orders().eq("status", "open"),
+        orders().eq("status", "in_progress"),
+        orders().eq("status", "completed"),
+        claims().eq("status", "open"),
+        claims().eq("status", "reviewing"),
+      ])).map(checked);
 
       setMetrics({
-        totalUsuarios:
-          usuariosResult.count ||
-          usuariosResult.data
-            ?.length ||
-          0,
-
-        totalProfesionales:
-          profesionales.length,
-
+        totalUsuarios,
+        totalProfesionales,
         profesionalesPendientes,
-
         profesionalesAprobados,
-
         profesionalesSuspendidos,
-
-        totalOrdenes:
-          ordenes.length,
-
+        totalOrdenes,
         ordenesAbiertas,
-
         ordenesActivas,
-
         ordenesCompletadas,
-
         reclamosAbiertos,
-
         reclamosRevision,
-
-        totalReclamosActivos:
-          reclamosAbiertos +
-          reclamosRevision,
+        totalReclamosActivos: reclamosAbiertos + reclamosRevision,
       });
     } catch (err) {
       console.error(
@@ -538,6 +410,8 @@ export default function AdminHomePage() {
         metrics.profesionalesPendientes,
       ]
     );
+
+  const displayCount = (value: number) => loading || error ? "\u2014" : value;
 
   const puede = (
     permission:
@@ -669,42 +543,42 @@ export default function AdminHomePage() {
             {puede("users") && (
             <button type="button" onClick={() => router.push("/admin/usuarios")} className="rounded-2xl border border-slate-200 bg-white p-5 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-slate-400 hover:shadow-lg">
               <p className="text-sm font-bold text-slate-500">{T("Usuarios", "Users")}</p>
-              <p className="mt-2 text-3xl font-black text-slate-950">{loading ? "—" : metrics.totalUsuarios}</p>
+              <p className="mt-2 text-3xl font-black text-slate-950">{displayCount(metrics.totalUsuarios)}</p>
             </button>
             )}
 
             {puede("providers") && (
             <button type="button" onClick={() => router.push("/admin/operaciones")} className="rounded-2xl border border-purple-200 bg-white p-5 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-purple-400 hover:shadow-lg">
               <p className="text-sm font-bold text-slate-500">{T("Profesionales", "Professionals")}</p>
-              <p className="mt-2 text-3xl font-black text-purple-700">{loading ? "—" : metrics.totalProfesionales}</p>
+              <p className="mt-2 text-3xl font-black text-purple-700">{displayCount(metrics.totalProfesionales)}</p>
             </button>
             )}
 
             {puede("orders") && (
             <button type="button" onClick={() => router.push("/admin/ordenes")} className="rounded-2xl border border-blue-200 bg-white p-5 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-blue-400 hover:shadow-lg">
               <p className="text-sm font-bold text-slate-500">{T("Órdenes", "Orders")}</p>
-              <p className="mt-2 text-3xl font-black text-blue-700">{loading ? "—" : metrics.totalOrdenes}</p>
+              <p className="mt-2 text-3xl font-black text-blue-700">{displayCount(metrics.totalOrdenes)}</p>
             </button>
             )}
 
             {puede("orders") && (
             <button type="button" onClick={() => router.push("/admin/ordenes?status=in_progress")} className="rounded-2xl border border-emerald-200 bg-white p-5 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-emerald-400 hover:shadow-lg">
               <p className="text-sm font-bold text-slate-500">{T("En curso", "In progress")}</p>
-              <p className="mt-2 text-3xl font-black text-emerald-700">{loading ? "—" : metrics.ordenesActivas}</p>
+              <p className="mt-2 text-3xl font-black text-emerald-700">{displayCount(metrics.ordenesActivas)}</p>
             </button>
             )}
 
             {puede("claims") && (
             <button type="button" onClick={() => router.push("/admin/reclamos")} className="rounded-2xl border border-red-200 bg-white p-5 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-red-400 hover:shadow-lg">
               <p className="text-sm font-bold text-slate-500">{T("Reclamos activos", "Active claims")}</p>
-              <p className="mt-2 text-3xl font-black text-red-700">{loading ? "—" : metrics.totalReclamosActivos}</p>
+              <p className="mt-2 text-3xl font-black text-red-700">{displayCount(metrics.totalReclamosActivos)}</p>
             </button>
             )}
 
             {puede("alerts") && (
             <button type="button" onClick={() => router.push("/admin/alertas")} className="rounded-2xl border border-amber-200 bg-white p-5 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-amber-400 hover:shadow-lg">
               <p className="text-sm font-bold text-slate-500">{T("Alertas", "Alerts")}</p>
-              <p className="mt-2 text-3xl font-black text-amber-700">{loading ? "—" : alertasPendientes}</p>
+              <p className="mt-2 text-3xl font-black text-amber-700">{displayCount(alertasPendientes)}</p>
             </button>
             )}
           </div>
@@ -729,7 +603,7 @@ export default function AdminHomePage() {
               titulo={T("Reclamos de trabajos", "Job claims")}
               descripcion={T("Revisa disputas abiertas, casos en revisión, evidencias y decisiones económicas.", "Review open disputes, cases under review, evidence, and financial decisions.")}
               icono="⚠️"
-              valor={`${metrics.totalReclamosActivos} ${T(
+              valor={`${displayCount(metrics.totalReclamosActivos)} ${T(
                 metrics.totalReclamosActivos === 1 ? "activo" : "activos",
                 "active"
               )}`}
@@ -747,7 +621,7 @@ export default function AdminHomePage() {
               titulo={T("Control de órdenes", "Order control")}
               descripcion={T("Consulta todas las solicitudes y trabajos de la plataforma y abre el expediente de cada orden.", "Review all platform requests and jobs and open each order record.")}
               icono="📋"
-              valor={`${metrics.totalOrdenes} ${T("registradas", "registered")}`}
+              valor={`${displayCount(metrics.totalOrdenes)} ${T("registradas", "registered")}`}
               color="blue"
               onClick={() =>
                 router.push(
@@ -792,7 +666,7 @@ export default function AdminHomePage() {
               titulo={T("Gestión de usuarios", "User management")}
               descripcion={T("Consulta clientes y profesionales, información de contacto, roles y actividad dentro de RELYDO.", "Review customers and professionals, contact information, roles, and activity within RELYDO.")}
               icono="👥"
-              valor={metrics.totalUsuarios}
+              valor={displayCount(metrics.totalUsuarios)}
               color="cyan"
               onClick={() =>
                 router.push(
@@ -807,7 +681,7 @@ export default function AdminHomePage() {
               titulo={T("Gestión de profesionales", "Professional management")}
               descripcion={T("Administra la red profesional, verificaciones, documentos, suspensiones y expedientes.", "Manage the professional network, verifications, documents, suspensions, and records.")}
               icono="🧰"
-              valor={`${metrics.totalProfesionales} ${T("total", "total")}`}
+              valor={`${displayCount(metrics.totalProfesionales)} ${T("total", "total")}`}
               color="purple"
               onClick={() =>
                 router.push(
@@ -822,7 +696,7 @@ export default function AdminHomePage() {
               titulo={T("Centro de alertas", "Alert center")}
               descripcion={T("Revisa reclamos activos, profesionales pendientes y situaciones que requieren atención.", "Review active claims, pending professionals, and situations requiring attention.")}
               icono="🔔"
-              valor={`${alertasPendientes} ${T(
+              valor={`${displayCount(alertasPendientes)} ${T(
                 alertasPendientes === 1 ? "pendiente" : "pendientes",
                 "pending"
               )}`}
@@ -867,7 +741,7 @@ export default function AdminHomePage() {
 
             <p className="mt-2 text-slate-700">
               {T("Tienes", "You have")}{" "}
-              <strong>{metrics.profesionalesPendientes}</strong>{" "}
+              <strong>{displayCount(metrics.profesionalesPendientes)}</strong>{" "}
               {T(
                 metrics.profesionalesPendientes === 1 ? "profesional pendiente de revisión." : "profesionales pendientes de revisión.",
                 metrics.profesionalesPendientes === 1 ? "professional pending review." : "professionals pending review."
@@ -876,15 +750,15 @@ export default function AdminHomePage() {
 
             <div className="mt-5 flex flex-wrap gap-3 text-sm font-bold">
               <span className="rounded-xl bg-white px-3 py-2 text-emerald-700">
-                {T("Aprobados", "Approved")}: {metrics.profesionalesAprobados}
+                {T("Aprobados", "Approved")}: {displayCount(metrics.profesionalesAprobados)}
               </span>
 
               <span className="rounded-xl bg-white px-3 py-2 text-amber-700">
-                {T("Pendientes", "Pending")}: {metrics.profesionalesPendientes}
+                {T("Pendientes", "Pending")}: {displayCount(metrics.profesionalesPendientes)}
               </span>
 
               <span className="rounded-xl bg-white px-3 py-2 text-red-700">
-                {T("Suspendidos", "Suspended")}: {metrics.profesionalesSuspendidos}
+                {T("Suspendidos", "Suspended")}: {displayCount(metrics.profesionalesSuspendidos)}
               </span>
             </div>
 
@@ -914,13 +788,13 @@ export default function AdminHomePage() {
 
             <p className="mt-2 text-slate-700">
               {T("Hay", "There are")}{" "}
-              <strong>{metrics.reclamosAbiertos}</strong>{" "}
+              <strong>{displayCount(metrics.reclamosAbiertos)}</strong>{" "}
               {T(
                 metrics.reclamosAbiertos === 1 ? "abierto" : "abiertos",
                 "open"
               )}{" "}
               {T("y", "and")}{" "}
-              <strong>{metrics.reclamosRevision}</strong>{" "}
+              <strong>{displayCount(metrics.reclamosRevision)}</strong>{" "}
               {T("en revisión.", "under review.")}
             </p>
 
@@ -964,7 +838,7 @@ export default function AdminHomePage() {
                   {T("Abiertas", "Open")}
                 </p>
                 <p className="mt-1 text-2xl font-black text-blue-700">
-                  {metrics.ordenesAbiertas}
+                  {displayCount(metrics.ordenesAbiertas)}
                 </p>
               </div>
 
@@ -973,7 +847,7 @@ export default function AdminHomePage() {
                   {T("Activas", "Active")}
                 </p>
                 <p className="mt-1 text-2xl font-black text-emerald-700">
-                  {metrics.ordenesActivas}
+                  {displayCount(metrics.ordenesActivas)}
                 </p>
               </div>
 
@@ -982,7 +856,7 @@ export default function AdminHomePage() {
                   {T("Completadas", "Completed")}
                 </p>
                 <p className="mt-1 text-2xl font-black text-slate-900">
-                  {metrics.ordenesCompletadas}
+                  {displayCount(metrics.ordenesCompletadas)}
                 </p>
               </div>
             </div>
