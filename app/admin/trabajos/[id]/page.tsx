@@ -200,6 +200,36 @@ export default function AdminTrabajoDetallePage() {
   const [ordenRealtime, setOrdenRealtime] = useState(false);
   const [ultimaConsulta, setUltimaConsulta] = useState<string | null>(null);
   const [errorSeguimiento, setErrorSeguimiento] = useState(false);
+  const [canCancel, setCanCancel] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  async function cancelByRelydo(id: string) {
+    const reason = window.prompt("Motivo de la cancelación definitiva por responsabilidad exclusiva de RELYDO")?.trim();
+    if (!reason || cancelling) return;
+    setCancelling(true);
+    try {
+      const token = (await supabase.auth.getSession()).data.session?.access_token;
+      if (!token) throw new Error("Sesión no disponible.");
+      async function submit(summary?: unknown) {
+        const response = await fetch("/api/customer/cancel-job",{
+          method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+token},
+          body:JSON.stringify({requestId:id,responsibility:"relydo",reason,preview:!summary,summary}),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Comprueba el estado de la resolución.");
+        return result;
+      }
+      const {summary} = await submit();
+      if (summary?.kind !== "relydo" || summary.requestId !== id) throw new Error("Resolución sin verificar.");
+      if (!window.confirm(["Cancelar por responsabilidad de RELYDO",reason,
+        "Efectivo pendiente a devolver, incluida tarifa: USD "+summary.refund.toFixed(2),
+        "Crédito promocional a restituir: USD "+summary.credit.toFixed(2),
+        "Sin penalización. RELYDO asume los costes no recuperables. Acción definitiva."].join("\n"))) return;
+      await submit(summary);
+      window.location.reload();
+    } catch (err) {
+      window.alert(err instanceof Error ? err.message : "Comprueba la resolución antes de reintentar.");
+    } finally { setCancelling(false); }
+  }
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -393,6 +423,7 @@ export default function AdminTrabajoDetallePage() {
         return;
       }
 
+        setCanCancel(hasAdminPermission(adminProfile.admin_role,"finance"));
       const { data: solicitudData, error: solicitudError } =
         await supabase
           .from("service_requests")
@@ -919,6 +950,11 @@ export default function AdminTrabajoDetallePage() {
           </div>
 
           <div className="border-t border-slate-200 px-7 py-5">
+            {canCancel && payment && (solicitud.status==="open" ||
+              (solicitud.status==="in_progress" && !solicitud.job_stage?.includes("working"))) && (
+              <button type="button" disabled={cancelling} className="mb-3 rounded-lg border px-3 py-2 text-red-700"
+                onClick={()=>void cancelByRelydo(solicitud.id)}>Cancelar por responsabilidad de RELYDO</button>
+            )}
             <div className="flex flex-wrap gap-2 text-xs text-slate-500">
               <span className="rounded-lg bg-slate-100 px-3 py-2">
                 Request ID: {solicitud.id}

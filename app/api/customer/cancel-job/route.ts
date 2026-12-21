@@ -1,3 +1,4 @@
+import { hasAdminPermission, isAdminRole } from "../../../lib/adminPermissions";
 import { financialPlan, financialStripe, reserveJobResolution, readJobResolution, FinancialGuardError } from "../../../lib/jobFinancialGuard";
 import { NextRequest, NextResponse } from "next/server";
 import Stripe from "stripe";
@@ -223,26 +224,33 @@ async function cancellationSources({ requestId, paymentId, sources, refundAmount
   return result;
 }
 
-async function restoreCredit(requestId: string, checkout: string, checkOnly: boolean) {
+type FullRefund = { actor: string; cause: string; reason: string; payment: string; checkout: string;
+  cash: {intent:string;charge:string;received:number}[];
+  prior: { intent:string; charge: string; id: string; amount: number }[] };
+async function restoreCredit(requestId: string, decision: Record<string, unknown>, checkOnly: boolean) {
   const { data, error } = await supabaseAdmin.rpc("restore_cancelled_referral_credit", {
-    p_request_id: requestId, p_checkout_id: checkout, p_check_only: checkOnly,
+    p_request_id: requestId, p_decision: decision, p_check_only: checkOnly,
   });
   if (error || data !== true) throw new FinancialGuardError(checkOnly
     ? "No se puede garantizar la restitución del crédito. Cancelación detenida."
     : "Restitución pendiente de conciliación. No repitas el pago.");
 }
 
-async function executeCancellationPlan(requestId: string, sources: PlanSources, baselineRefundedAmount?: number, restoreCheckout?: string) {
+async function executeCancellationPlan(requestId: string, sources: PlanSources, baselineRefundedAmount?: number, fullRefund?: FullRefund) {
   const plan = await financialPlan(stripe, sources);
   const decision = baselineRefundedAmount === undefined ? { plan } : { plan, baselineRefundedAmount };
-  if (restoreCheckout) Object.assign(decision, { restoreCheckout });
+  if (fullRefund) {
+    Object.assign(decision, { fullRefund });
+    await restoreCredit(requestId, decision, true);
+  }
   await reserveJobResolution(supabaseAdmin, requestId, "customer_cancel", decision, stripe);
+  const executor = fullRefund ? financialStripe(stripe, supabaseAdmin, "customer_cancel", fullRefund.prior) : settlement;
   const transfers: string[] = [], refunds: string[] = [];
   // Preserve compensation-before-refund ordering using the same reserved entries.
   for (const entry of [...plan.filter(e => e.kind === "transfer"), ...plan.filter(e => e.kind === "refund")]) {
     const receipt = entry.kind === "transfer"
       ? await settlement.transfer(entry.params as Stripe.TransferCreateParams)
-      : await settlement.refund(entry.params as Stripe.RefundCreateParams);
+      : await executor.refund(entry.params as Stripe.RefundCreateParams);
     (entry.kind === "transfer" ? transfers : refunds).push(receipt.id);
     if (entry.kind === "refund" && entry.source.fundingSourceId) {
       const { error } = await supabaseAdmin.from("payment_reassignment_source_refunds").upsert({
@@ -252,6 +260,7 @@ async function executeCancellationPlan(requestId: string, sources: PlanSources, 
       if (error) throw new FinancialGuardError("Stripe confirmó el reembolso, pero falta registrar su ledger. Reintenta la misma cancelación.");
     }
   }
+  if (fullRefund) await restoreCredit(requestId, decision, false);
   return { transfers, refunds };
 }
 
@@ -395,7 +404,16 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (serviceRequest.customer_id !== user.id) {
+    const admin = body.responsibility === "relydo";
+    const customerId = serviceRequest.customer_id;
+    if (admin) {
+      const { data: actor, error } = await supabaseAdmin.from("profiles").select("role,admin_role").eq("id",user.id).maybeSingle();
+      if (error || actor?.role !== "admin" || !isAdminRole(actor.admin_role) ||
+          !hasAdminPermission(actor.admin_role,"orders") || !hasAdminPermission(actor.admin_role,"finance")) {
+        return NextResponse.json({error:"Se requiere autoridad financiera y de órdenes."},{status:403});
+      }
+      if (!reason || reason.length > 500) throw new FinancialGuardError("Indica un motivo de hasta 500 caracteres.");
+    } else if (customerId !== user.id) {
       return NextResponse.json(
         {
           error:
@@ -420,6 +438,23 @@ export async function POST(request: NextRequest) {
     };
     const previousResolution = await readJobResolution(supabaseAdmin, requestId, "customer_cancel");
     let ownRefunds: OwnRefund[] = [];
+    const saved = previousResolution?.decision?.fullRefund as FullRefund | undefined;
+    if (previousResolution && (admin !== (saved?.cause === "relydo") ||
+        (saved && (saved.actor !== user.id || ((!preview || admin) && saved.reason !== reason))))) {
+      throw new FinancialGuardError("La resolución reservada pertenece a otra decisión.");
+    }
+    if (saved && preview && serviceRequest.status !== "cancelled") {
+      // Only the same verified decision may resume after an interrupted settlement.
+      const plan = previousResolution?.decision?.plan;
+      if (!Array.isArray(plan)) throw new FinancialGuardError("Resolución incompleta.");
+      const refund = plan.reduce((sum: number, e: {params:{amount:number}})=>sum+e.params.amount,0)/100;
+      const {data:r,error} = await supabaseAdmin.from("referral_credit_checkouts").select("amount_cents")
+        .eq("id",saved.checkout).eq("request_id",requestId).eq("customer_id",customerId).maybeSingle();
+      if(error || !r) throw new FinancialGuardError("Crédito sin verificar.");
+      const resumed = quote({kind:admin?"relydo":"provider_release",paymentId:saved.payment,...(admin?{reason}:{}),
+        refund,retained:0,credit:Number(r.amount_cents)/100},true);
+      if (resumed) return resumed;
+    }
     if (preview && (previousResolution || serviceRequest.status === "cancelled")) {
       throw new FinancialGuardError("Ya existe una resolución. Comprueba su estado antes de continuar.");
     }
@@ -447,8 +482,9 @@ export async function POST(request: NextRequest) {
     p_request_id: requestId, p_owner: "customer_cancel",
   });
   if (settleError || !settled?.settled) throw new FinancialGuardError("La cancelación conserva pasos pendientes de conciliación.");
-  if (previousResolution.decision?.restoreCheckout) {
-    await restoreCredit(requestId, previousResolution.decision.restoreCheckout, false);
+  if (saved) {
+    await restoreCredit(requestId, previousResolution.decision, false);
+    return NextResponse.json({ success: true, alreadyCancelled: true, requestId });
   }
   const now = new Date().toISOString();
 
@@ -511,7 +547,7 @@ export async function POST(request: NextRequest) {
     // cash for new contracts. Historical bookings retain their accepted fee.
     // ======================================================
 
-    if (serviceRequest.status === "open") {
+    if (serviceRequest.status === "open" || admin) {
       const {
         data: activeReassignment,
         error: activeReassignmentError,
@@ -540,7 +576,7 @@ export async function POST(request: NextRequest) {
       }
 
       // OPEN REALMENTE SIN DINERO
-      if (!activeReassignment) {
+      if (!activeReassignment && !admin) {
         const { data: payments, error } = await supabaseAdmin.from("payments")
           .select("id").eq("request_id", requestId).limit(1);
         if (error || payments?.length) {
@@ -577,6 +613,16 @@ export async function POST(request: NextRequest) {
         });
       }
 
+      let paymentId = activeReassignment?.original_payment_id;
+      if (admin && serviceRequest.status === "in_progress") {
+        if (activeReassignment) throw new FinancialGuardError("Reasignación sin concluir.");
+        const {data, error} = await supabaseAdmin.from("payments").select("id")
+          .eq("request_id",requestId).eq("customer_id",customerId).eq("provider_id",serviceRequest.preferred_provider_id)
+          .not("paid_at","is",null).order("created_at",{ascending:false}).limit(1).maybeSingle();
+        if (error || !data) throw new FinancialGuardError("Pago no acreditado.");
+        paymentId = data.id;
+      }
+      if (!paymentId) throw new FinancialGuardError("No hay fondos verificables para esta decisión.");
       const {
         data: originalPayment,
         error: originalPaymentError,
@@ -595,7 +641,7 @@ export async function POST(request: NextRequest) {
           payment_provider,
           provider_payment_id
         `)
-        .eq("id", activeReassignment.original_payment_id)
+        .eq("id", paymentId).eq("request_id",requestId)
         .maybeSingle();
 
       if (originalPaymentError || !originalPayment) {
@@ -608,7 +654,7 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      if (originalPayment.customer_id !== user.id) {
+      if (originalPayment.customer_id !== customerId) {
         return NextResponse.json(
           {
             error:
@@ -651,7 +697,7 @@ export async function POST(request: NextRequest) {
           customer_total_amount
         `)
         .eq("request_id", requestId)
-        .eq("customer_id", user.id)
+        .eq("customer_id", customerId)
         .not("paid_at", "is", null)
         .order("created_at", { ascending: true })
         .limit(1)
@@ -678,9 +724,13 @@ export async function POST(request: NextRequest) {
         originalEconomicPayment.customer_total_amount
       );
 
-      const terms = await cancellationTerms(originalEconomicPayment.referral_credit_reservation_id, requestId, user.id);
-      const restoreCheckout = terms && Number(originalEconomicPayment.referral_credit_applied) > 0
-        ? originalEconomicPayment.referral_credit_reservation_id : undefined;
+      const checkout = originalEconomicPayment.referral_credit_reservation_id;
+      const terms = await cancellationTerms(checkout, requestId, customerId);
+      if (admin && !terms) throw new FinancialGuardError("Contrato histórico. Se conservan sus condiciones originales.");
+      const restoreCheckout = terms && Number(originalEconomicPayment.referral_credit_applied)>0;
+      const full: FullRefund | undefined = terms ? {actor:user.id,cause:admin?"relydo":"provider",
+        reason, payment:originalPayment.id,checkout,cash:[],prior:[]} : undefined;
+      if (full && (!checkout || reason.length>500)) throw new FinancialGuardError("Falta contrato o motivo válido.");
       const originalServiceFeeAmount = terms ? 0 : dinero(
         originalEconomicPayment.customer_fee_amount ??
           Math.max(
@@ -688,7 +738,6 @@ export async function POST(request: NextRequest) {
             originalEconomicTotal - originalJobAmount
           )
       );
-      if (restoreCheckout) await restoreCredit(requestId, restoreCheckout, true);
 
       if (
         !Number.isFinite(originalJobAmount) ||
@@ -710,10 +759,55 @@ export async function POST(request: NextRequest) {
 
       const refundPreview = (refund: number) => {
         if (!Number.isFinite(refund) || refund < 0) throw new FinancialGuardError("Saldo no verificable.");
-        return quote({ kind: "provider_release", paymentId: originalPayment.id,
+        return quote({ kind: admin ? "relydo" : "provider_release", paymentId: originalPayment.id,
+          ...(admin ? {reason} : {}),
           refund, retained: originalServiceFeeAmount,
           credit: restoreCheckout ? Number(originalEconomicPayment.referral_credit_applied) : 0 }, !!terms);
       };
+      if (full) {
+        // Reconcile each physical charge. A prior refund must exist both in Stripe and in the ledger.
+        const cash = cents(originalPayment.customer_charge_amount ?? originalPayment.customer_total_amount);
+        const parts = liveSources.length ? liveSources.map(s=>({ intent:s.stripe_payment_intent_id,
+          allocated:cents(s.allocated_customer_amount), prior:cents(s.refundedAmount) }))
+          : [{ intent:originalPayment.provider_payment_id, allocated:cash, prior:cents(originalPayment.refunded_amount) }];
+        let due = 0;
+        const seen = new Set<string>();
+        for (const part of parts) {
+          if (!part.intent) throw new FinancialGuardError("Falta origen del pago.");
+          const intent = await stripe.paymentIntents.retrieve(part.intent);
+          const charge = typeof intent.latest_charge === "string" ? intent.latest_charge : intent.latest_charge?.id;
+          if (!charge || seen.has(charge) || !Number.isSafeInteger(intent.amount_received) || intent.status !== "succeeded" || intent.currency !== "usd" || intent.livemode !== false)
+            throw new FinancialGuardError("Pago de prueba sin acreditar.");
+          seen.add(charge);
+          const list = await stripe.refunds.list({charge,limit:100});
+          if (list.has_more) throw new FinancialGuardError("Historial incompleto.");
+          let refunded = 0;
+          for (const item of list.data) {
+            if (!Number.isSafeInteger(item.amount) || item.amount<=0 || item.status !== "succeeded" || item.currency !== "usd" || item.charge !== charge)
+              throw new FinancialGuardError("Devolución sin confirmar.");
+            if (ownRefunds.some(x=>x.id===item.id)) continue;
+            full.prior.push({intent:part.intent,charge,id:item.id,amount:item.amount});
+            refunded += item.amount;
+          }
+          if (part.allocated-part.prior !== intent.amount_received-refunded || part.allocated<part.prior)
+            throw new FinancialGuardError("El saldo de Stripe y el saldo asignado no coinciden.");
+          full.cash.push({intent:part.intent,charge,received:intent.amount_received});
+          due += part.allocated-part.prior;
+        }
+        full.cash.sort((a,b)=>a.intent.localeCompare(b.intent));
+        full.prior.sort((a,b)=>a.id.localeCompare(b.id));
+        const response = refundPreview(due/100);
+        if (response) return response;
+        const stage = admin ? "relydo" : "open_after_provider_release";
+        const sources: PlanSources = liveSources.length ? await cancellationSources({requestId,paymentId,sources:liveSources,
+          refundAmount:due/100,stage,reason}) : due ? [{key:"payment:"+paymentId,paymentIntentId:parts[0].intent,
+          refund:{payment_intent:parts[0].intent,amount:due,...(admin ? {} : {reason:"requested_by_customer" as const}),
+          metadata:{request_id:requestId,payment_id:paymentId,cancellation_stage:stage}}}] : [];
+        const result=await executeCancellationPlan(requestId,sources,undefined,full);
+        return NextResponse.json({success:true,requestId,cancellationStage:stage,customerRefundAmount:due/100,
+          providerAwardAmount:0,relydoCancellationAmount:0,penaltyAmount:0,penaltyPercent:0,
+          stripeRefundIds:result.refunds,stripeRefundId:result.refunds[0]||null});
+      }
       if (liveSources.length > 0) {
         customerRefundAmount = dinero(
           Math.max(
@@ -726,7 +820,7 @@ export async function POST(request: NextRequest) {
         if (response) return response;
         const sources = await cancellationSources({ requestId, paymentId: originalPayment.id, sources: liveSources,
           refundAmount: customerRefundAmount, stage: "open_after_provider_release", reason });
-        stripeRefundIds = (await executeCancellationPlan(requestId, sources, undefined, restoreCheckout)).refunds;
+        stripeRefundIds = (await executeCancellationPlan(requestId, sources)).refunds;
       } else {
         if (!originalPayment.provider_payment_id) {
           return NextResponse.json(
@@ -776,7 +870,7 @@ export async function POST(request: NextRequest) {
             metadata: { request_id: requestId, payment_id: String(originalPayment.id), cancellation_stage: "open_after_provider_release",
               cancellation_reason: reason, customer_refund_amount: customerRefundAmount.toFixed(2), payment_type: "customer_cancellation_open_credit_refund" },
           } }] : [];
-        stripeRefundIds = (await executeCancellationPlan(requestId, sources, alreadyRefunded, restoreCheckout)).refunds;
+        stripeRefundIds = (await executeCancellationPlan(requestId, sources, alreadyRefunded)).refunds;
 
         const now = new Date().toISOString();
 
@@ -836,7 +930,6 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      if (restoreCheckout) await restoreCredit(requestId, restoreCheckout, false);
       const now = new Date().toISOString();
 
       const { error: closeReassignmentError } =
@@ -846,7 +939,7 @@ export async function POST(request: NextRequest) {
             status: "cancelled",
             updated_at: now,
           })
-          .eq("id", activeReassignment.id);
+          .eq("id", activeReassignment!.id);
 
       if (closeReassignmentError) {
         return NextResponse.json(

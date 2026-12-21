@@ -163,21 +163,37 @@ test('P07 consumed credit: provider release, confirmed plan, one non-cash return
  await pg.exec(`
   create function auth.role() returns text language sql as $$select 'service_role'::text$$;
   create function co_lock_job(uuid) returns void language sql as $$select$$;
-  alter table payment_reassignments add column request_id uuid;
-  create table job_financial_resolutions(request_id uuid,owner text,decision jsonb,plan jsonb);
+  alter table profiles add column admin_role text;
+  alter table payment_reassignments add column request_id uuid,add column replacement_payment_id uuid,add column updated_at timestamptz;
+  alter table service_requests add column job_stage text,add column cancellation_reason text,add column cancelled_at timestamptz;
+  alter table payments add column released_at timestamptz,add column stripe_transfer_id text,
+   add column cancellation_stage text,add column cancellation_penalty_percent numeric,add column cancellation_penalty_amount numeric,
+   add column cancellation_provider_amount numeric,add column cancellation_platform_amount numeric,add column cancellation_processed_at timestamptz;
+  create table job_financial_resolutions(request_id uuid,owner text,decision jsonb,plan jsonb,state text default 'settled');
+  create table job_financial_steps(request_id uuid,kind text,receipt jsonb);
+  create table change_orders(request_id uuid,status text);
+  create table payment_reassignment_funding_sources(id uuid,payment_id uuid,stripe_payment_intent_id text,allocated_customer_amount numeric,transferred_at timestamptz,stripe_transfer_id text);
+  create table payment_reassignment_source_refunds(funding_source_id uuid,stripe_payment_intent_id text,refunded_amount numeric,stripe_refund_id text);
+  create function co_assert_job_operation(uuid,text) returns void language sql as $$select$$;
+  create function co_claim_blocks_finance(uuid) returns boolean language sql as $$select false$$;
   create function settle_job_financial_resolution(uuid,text) returns jsonb language sql as
    $$select jsonb_build_object('settled',current_setting('fixture.confirmed',true)='yes')$$;
  `);
  await pg.exec(fs.readFileSync('supabase/migrations/202612220001_restore_cancelled_referral_credit.sql','utf8'));
  const r=await reserve(true,10,20,{...snapshot(),cancel_policy:'v2'});
- await attach(r);await pay(r,{paid_at:new Date().toISOString()});
+ await attach(r);await pay(r,{paid_at:new Date().toISOString(),refunded_amount:5});
  const before=await balance();
- await query("insert into payment_reassignments(request_id,status) values($1,'available')",[id(10)]);
- const restore=async check=>(await query('select restore_cancelled_referral_credit($1,$2,$3) ok',[id(10),r.id,check])).rows[0].ok;
+ const payment=(await query("select id from payments")).rows[0].id;
+ await query("insert into payment_reassignments(request_id,status,original_payment_id) values($1,'available',$2)",[id(10),payment]);
+ const decision={fullRefund:{checkout:r.id,actor:id(2),cause:'provider',reason:'released',payment,cash:[{intent:'pi1',charge:'ch1',received:Number(r.charge_cents)}],prior:[{id:'re1',intent:'pi1',charge:'ch1',amount:500}]},
+  plan:[{kind:'refund',chargeId:'ch1',currency:'usd',source:{paymentId:payment,paymentIntentId:'pi1'},params:{payment_intent:'pi1',amount:r.charge_cents-500}}]};
+ const restore=async check=>(await query('select restore_cancelled_referral_credit($1,$2,$3) ok',[id(10),JSON.stringify(decision),check])).rows[0].ok;
  assert.equal(await restore(true),true);
- await assert.rejects(restore(false),/INVALID_CANCELLED_CREDIT/);
- await query("update service_requests set status='cancelled' where id=$1",[id(10)]);
- await query("insert into job_financial_resolutions values($1,'customer_cancel',$2,$3)",[id(10),JSON.stringify({restoreCheckout:r.id}),JSON.stringify([{kind:'refund'}])]);
+ decision.plan[0].params.amount--;
+ await assert.rejects(restore(true),/REFUND_AMOUNT_MISMATCH/);
+ decision.plan[0].params.amount++;
+ await assert.rejects(restore(false),/UNRESERVED_PLAN/);
+ await query("insert into job_financial_resolutions(request_id,owner,decision,plan) values($1,'customer_cancel',$2,$3)",[id(10),JSON.stringify(decision),JSON.stringify(decision.plan)]);
  await assert.rejects(restore(false),/UNSETTLED_CANCELLATION/);
  assert.equal(await balance(),before);
  await pg.exec("set fixture.confirmed='yes'");

@@ -64,7 +64,7 @@ export async function reserveJobResolution(db: SupabaseClient, requestId: string
   // Recover receipts BEFORE legacy route logic lists/skips existing effects.
   // This path only observes Stripe; it never creates a financial movement.
   if (stripe) {
-    const executor = financialStripe(stripe, db, owner);
+    const executor = financialStripe(stripe, db, owner, (decision.fullRefund as {prior?: PriorRefund[]} | undefined)?.prior);
     for (const step of reservation.pending_steps || []) await executor.recover(step.kind, step.params);
   }
   return reservation;
@@ -97,7 +97,8 @@ export function applyFinancialJobUpdate(db: SupabaseClient, requestId: string, o
  * Persist a single immutable instruction per charge and direction before Stripe.
  * A second route cannot take ownership, even after a claim has been closed.
  */
-export function financialStripe(stripe: Stripe, db: SupabaseClient, owner: string) {
+type PriorRefund = {charge:string; id:string; amount:number};
+export function financialStripe(stripe: Stripe, db: SupabaseClient, owner: string, prior: PriorRefund[] = []) {
   async function execute(kind: "transfer" | "refund", params: Stripe.TransferCreateParams | Stripe.RefundCreateParams, readOnly = false) {
     const requestId = String((params.metadata && params.metadata.request_id) || "");
     if (!requestId) throw new FinancialGuardError("Falta el trabajo del movimiento financiero.");
@@ -142,8 +143,15 @@ export function financialStripe(stripe: Stripe, db: SupabaseClient, owner: strin
       ? await stripe.transfers.list({ ...(transferGroup ? { transfer_group: transferGroup } : {}), limit: 100 })
       : await stripe.refunds.list({ charge: chargeId, limit: 100 });
     if (existing.has_more) throw new FinancialGuardError("Hay más movimientos que revisar antes de continuar.");
-    const relevant = existing.data.filter(item => kind === "refund" ||
-      (item as Stripe.Transfer).source_transaction === chargeId);
+    const verified = owner === "customer_cancel" && kind === "refund" ? prior.filter(p=>p.charge===chargeId) : [];
+    for (const p of verified) {
+      if (!existing.data.some(item => item.id===p.id && item.amount===p.amount && item.currency===expected.currency &&
+          (item as Stripe.Refund).status==="succeeded" && (item as Stripe.Refund).charge===chargeId)) {
+        throw new FinancialGuardError("Cambió una devolución previa. Requiere conciliación.");
+      }
+    }
+    const relevant = existing.data.filter(item => kind === "refund"
+      ? !verified.some(p=>p.id===item.id) : (item as Stripe.Transfer).source_transaction === chargeId);
     if (relevant.some(item => item.metadata?.relydo_financial_step_id !== step.id)) {
       throw new FinancialGuardError("Este cargo tiene movimientos anteriores sin conciliar. No se creará otro movimiento.");
     }

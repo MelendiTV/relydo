@@ -48,6 +48,20 @@ before(async()=>{
  await pg.exec(migration);
  await pg.exec(fs.readFileSync(path.join(__dirname,'../supabase/migrations/202609270001_change_order_refund_projection.sql'),'utf8'));
  await pg.exec("alter table public.payment_reassignments add column original_payment_id uuid, add column replacement_payment_id uuid, add column available_credit numeric, add column created_at timestamptz default now(), add column updated_at timestamptz;");
+ await pg.exec(`
+  create table profiles(id uuid primary key,role text,admin_role text);
+  create table offers(request_id uuid,status text);
+  create table payments(id uuid primary key,request_id uuid,customer_id uuid,provider_id uuid,payment_provider text,currency text,
+   paid_at timestamptz,released_at timestamptz,stripe_transfer_id text,referral_credit_reservation_id uuid,referral_credit_applied numeric,
+   customer_charge_amount numeric,customer_total_amount numeric,refunded_amount numeric,provider_payment_id text,status text,
+   cancellation_stage text,cancellation_penalty_percent numeric,cancellation_penalty_amount numeric,cancellation_provider_amount numeric,
+   cancellation_platform_amount numeric,cancellation_processed_at timestamptz,updated_at timestamptz);
+  create table referral_credit_checkouts(id uuid,request_id uuid,customer_id uuid,state text,snapshot jsonb,amount_cents bigint,charge_cents bigint);
+  create table referral_credit_movements(checkout_id uuid,customer_id uuid,kind text,amount_cents bigint,unique(checkout_id,kind));
+  create table payment_reassignment_funding_sources(id uuid,payment_id uuid,stripe_payment_intent_id text,allocated_customer_amount numeric,transferred_at timestamptz,stripe_transfer_id text);
+  create table payment_reassignment_source_refunds(funding_source_id uuid,stripe_payment_intent_id text,refunded_amount numeric,stripe_refund_id text);
+ `);
+ await pg.exec(fs.readFileSync('supabase/migrations/202612220001_restore_cancelled_referral_credit.sql','utf8'));
 });
 beforeEach(async()=>{
  await pg.exec("reset role;set request.jwt.claim.role='service_role';truncate public.job_financial_steps,public.job_financial_resolutions,public.change_orders,public.job_claims,public.payment_reassignments,public.service_requests cascade;");
@@ -83,9 +97,10 @@ function endpoint(kind='release', automatic='enabled') {
    if(state.failTransferCharge===params.source_transaction)throw Error('simulated transfer failure');
    const item={...structuredClone(params),transfer_group:params.transfer_group||'inherited_'+params.source_transaction,id:'tr_'+(state.transfers.length+1),amount_reversed:0};state.transfers.push(item);return item;}},
   refunds:{list:async({charge})=>({data:state.refunds.filter(r=>r.charge===charge),has_more:!!state.moreRefunds}),create:async params=>{const item={...structuredClone(params),id:'re_'+(state.refunds.length+1),charge:params.payment_intent.replace('pi_','ch_'),currency:'usd',status:'succeeded'};state.refunds.push(item);return item;}}};
- const db={auth:{getUser:async()=>({data:{user:{id:kind==='release'?provider:customer}}})},
+ const db={auth:{getUser:async()=>({data:{user:{id:kind==='release'?provider:(state.actor||customer)}}})},
   rpc:async(name,args)=>{
    state.calls.push([name,structuredClone(args)]);
+   if(name==='restore_cancelled_referral_credit' && (state.denyRestore || (state.failFinal && !args.p_check_only))) return {error:{message:'denied'}};
    if((name==='record_job_financial_step'&&state.failReceipt)||(name==='cancel_job'&&state.failCancel))return {data:null,error:{message:'simulated failure'}};
    try{await pg.exec('set role service_role');return {data:await call(name,Object.values(args)),error:null};}
    catch(e){return {data:null,error:{message:e.message}};}
@@ -106,6 +121,10 @@ function endpoint(kind='release', automatic='enabled') {
      rows=rows.slice(offset,limit);
      if(mutation){
       state.writes.push([table,structuredClone(mutation[1])]);
+      if(state.linkLedger && table==='payment_reassignment_source_refunds'){
+       const item=mutation[1];
+       await pg.query("insert into payment_reassignment_source_refunds values($1,$2,$3,$4)",[item.funding_source_id,item.stripe_payment_intent_id,item.refunded_amount,item.stripe_refund_id]);
+      }
       if((table==='payments'&&state.failPaymentSave&&mutation[1].released_at)||(table==='payment_reassignment_source_refunds'&&state.failLedger))return resolve({data:null,error:{message:'save failure'}});
       if(sqlTables.has(table)){
        assert.equal(mutation[0],'update');
@@ -134,6 +153,11 @@ function endpoint(kind='release', automatic='enabled') {
    // SQL/Stripe behavior is exercised in customer-referral-awards*.test.cjs.
    if(name.endsWith('/customerReferralAwards'))return {awardCustomerReferral:async()=>({outcome:'not_referred'}),retryCustomerReferralAwards:async()=>{}};
    if(name.endsWith('/serverNotifications'))return {sendRelydoNotification:async()=>{}};
+   if(name.endsWith('/adminPermissions')){
+    const permissions={};
+    vm.runInNewContext(ts.transpileModule(fs.readFileSync('app/lib/adminPermissions.ts','utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText,{exports:permissions});
+    return permissions;
+   }
    throw Error('Unexpected dependency '+name);
   }});
  const token='x.'+Buffer.from(JSON.stringify({session_id:'session'})).toString('base64url')+'.x';
@@ -167,11 +191,74 @@ test('P07 round penalty once, allocate residual cent and never refund promotiona
  const q=(await f.run({preview:true})).body.summary;
  assert.deepEqual([q.penalty,q.professional,q.retained,q.refund],[10.01,8.01,7,87.04]);
 });
+async function fullFixture(prior=0){
+ await pg.exec("truncate payments,profiles,referral_credit_checkouts,referral_credit_movements,payment_reassignment_funding_sources,payment_reassignment_source_refunds");
+ await pg.query("insert into profiles values($1,'customer',null),($2,'admin','super_admin')",[customer,co]);
+ await pg.query("insert into payments(id,request_id,customer_id,provider_id,payment_provider,currency,paid_at,referral_credit_reservation_id,referral_credit_applied,customer_charge_amount,customer_total_amount,refunded_amount,provider_payment_id,status) values($1,$2,$3,$4,'stripe','USD',now(),$2,0,105,105,$5,'pi_base','paid')",[paymentId,job,customer,provider,prior]);
+ await pg.query("insert into referral_credit_checkouts values($1,$1,$2,'consumed',$3,0,10500)",[job,customer,JSON.stringify({cancel_policy:'v2'})]);
+ await pg.query("insert into referral_credit_movements values($1,$2,'reserve',0),($1,$2,'consume',0)",[job,customer]);
+}
+test('P07 RELYDO requires orders and finance, binds reason and refunds residual only once',async()=>{
+ await setupJob('in_progress','arrived');await fullFixture(15);
+ const f=versionedCancellation();f.state.actor=co;
+ f.state.rows.profiles=[{id:co,role:'admin',admin_role:'operations_manager'}];
+ const args={responsibility:'relydo',reason:'verified internal cancellation'};
+ assert.equal((await f.run({...args,preview:true})).status,403);
+ f.state.rows.profiles[0].admin_role='super_admin';
+ f.state.rows.payments[0].refunded_amount=15;
+ f.state.refunds.push({id:'re_previous',charge:'ch_base',amount:1500,currency:'usd',status:'succeeded'});
+ const preview=await f.run({...args,preview:true}),summary=preview.body.summary;
+ assert.equal(preview.status,200,JSON.stringify(preview));assert.equal(summary.refund,90);
+ assert.equal((await f.run({...args,reason:'changed',summary})).status,409);
+ const result=await f.run({...args,summary});assert.equal(result.status,200,JSON.stringify(result));
+ assert.equal((await resolution()).decision.fullRefund.actor,co);
+ assert.equal((await resolution()).decision.fullRefund.reason,args.reason);
+ assert.equal((await f.run({...args,summary})).status,200);
+ assert.equal(f.state.refunds.length,2);assert.equal(f.state.refunds[1].amount,9000);
+ assert.equal(f.state.transfers.length,0);
+});
+
+test('P07 RELYDO interrupted final projection resumes without a second refund',async()=>{
+ await setupJob('in_progress','on_the_way');await fullFixture();
+ const f=versionedCancellation();f.state.actor=co;f.state.rows.profiles=[{id:co,role:'admin',admin_role:'super_admin'}];
+ f.state.rows.referral_credit_checkouts[0].amount_cents=0;
+ const args={responsibility:'relydo',reason:'confirmed operating error'};
+ const {body:{summary}}=await f.run({...args,preview:true});
+ f.state.failFinal=true;
+ assert.equal((await f.run({...args,summary})).status,409);assert.equal(f.state.refunds.length,1);
+ f.state.failFinal=false;
+ const resumed=await f.run({...args,preview:true});assert.equal(resumed.status,200,JSON.stringify(resumed));
+ const done=await f.run({...args,summary:resumed.body.summary});
+ assert.equal(done.status,200,JSON.stringify(done));assert.equal(f.state.refunds.length,1);
+});
+
 test('P07 provider release refunds the fee once',async()=>{
  await setupJob('open');await pg.query("insert into public.payment_reassignments(id,request_id,status,original_payment_id) values($1,$2,'available',$3)",[reassignmentId,job,paymentId]);
+ await fullFixture();
  const f=versionedCancellation(), summary=(await f.run({preview:true})).body.summary;
  assert.equal(summary.refund,105);assert.equal(summary.retained,0);
- assert.equal((await f.run({summary})).status,200);assert.equal(f.state.refunds.length,1);
+ const result=await f.run({summary});assert.equal(result.status,200,JSON.stringify(result));assert.equal(f.state.refunds.length,1);
+});
+test('P07 full reassignment reconciles two sources and rejects an incorrect prior receipt before dispatch',async()=>{
+ await setupJob('open');await fullFixture();
+ await pg.query("insert into payment_reassignments(id,request_id,status,original_payment_id) values($1,$2,'available',$3)",[reassignmentId,job,paymentId]);
+ const f=versionedCancellation();f.state.linkLedger=true;
+ const parts=[[fundingId,'pi_one',55],[co,'pi_two',50]];
+ for(const [id,intent,amount] of parts){
+  await pg.query('insert into payment_reassignment_funding_sources values($1,$2,$3,$4,null,null)',[id,paymentId,intent,amount]);
+  f.state.rows.payment_reassignment_funding_sources.push({id,payment_id:paymentId,stripe_payment_intent_id:intent,allocated_customer_amount:amount,transferred_at:null});
+ }
+ await pg.query("insert into payment_reassignment_source_refunds values($1,'pi_one',5,'re_earlier')",[fundingId]);
+ f.state.rows.payment_reassignment_source_refunds.push({funding_source_id:fundingId,stripe_payment_intent_id:'pi_one',refunded_amount:5,stripe_refund_id:'re_earlier'});
+ f.state.refunds.push({id:'re_wrong',charge:'ch_one',status:'succeeded',amount:500,currency:'usd'});
+ const retrieve=f.stripe.paymentIntents.retrieve;
+ f.stripe.paymentIntents.retrieve=async id=>({...await retrieve(id),amount_received:id==='pi_one'?5500:5000});
+ const {body:{summary}}=await f.run({preview:true});assert.equal(summary.refund,100);
+ assert.equal((await f.run({summary})).status,409);assert.equal(f.state.refunds.length,1);
+ f.state.refunds[0].id='re_earlier';
+ const result=await f.run({summary});assert.equal(result.status,200,JSON.stringify(result));
+ assert.deepEqual(f.state.refunds.map(x=>x.amount),[500,5000,5000]);
+ assert.equal((await pg.query("select sum(refunded_amount)::int n from payment_reassignment_source_refunds")).rows[0].n,105);
 });
 test('P07 terms are those accepted, even if the current rates change',async()=>{
  await setupJob('in_progress','arrived');const f=versionedCancellation();
@@ -182,8 +269,9 @@ test('P07 terms are those accepted, even if the current rates change',async()=>{
 test('P07 missing credit restoration permission blocks provider refund before reservation',async()=>{
  await setupJob('open');await pg.query("insert into public.payment_reassignments(id,request_id,status,original_payment_id) values($1,$2,'available',$3)",[reassignmentId,job,paymentId]);
  const f=versionedCancellation();
- Object.assign(f.state.rows.payments[0],{referral_credit_applied:3,customer_charge_amount:102});
- assert.equal((await f.run({preview:true})).status,409);
+ f.state.denyRestore=true;
+ const {body:{summary}}=await f.run({preview:true});
+ assert.equal((await f.run({summary})).status,409);
  assert.ok(f.state.calls.some(([name])=>name==='restore_cancelled_referral_credit'));
  assert.equal(f.state.writes.length+f.state.refunds.length+f.state.transfers.length,0);
 });
