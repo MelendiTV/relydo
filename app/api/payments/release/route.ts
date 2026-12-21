@@ -966,99 +966,71 @@ export async function GET(
     const ahora =
       new Date().toISOString();
 
-    const {
-      data: duePayments,
-      error: duePaymentsError,
-    } = await supabaseAdmin
-      .from("payments")
-      .select(`
-        id,
-        request_id,
-        release_due_at,
-        released_at
-      `)
-      .is("released_at", null)
-      .not("release_due_at", "is", null)
-      .lte("release_due_at", ahora)
-      .order("release_due_at", {
-        ascending: true,
-      })
-      .order("id", { ascending: true })
-      .limit(50);
+    const pageSize = 50;
+    const batchSize = 25;
+    const selected = new Set<string>();
+    let pendingOriginalPayments = 0;
+    let pendingChangeOrders = 0;
+    let scanPayments = true;
+    let scanChanges = true;
 
-    if (duePaymentsError) {
-      console.error(
-        "Error buscando pagos con ventana vencida:",
-        duePaymentsError
-      );
+    // Seleccionar antes de liberar: las escrituras del lote no alteran el orden de lectura.
+    for (let offset = 0; selected.size < batchSize && (scanPayments || scanChanges); offset += pageSize) {
+      const candidates = new Set<string>();
+      if (scanPayments) {
+        const query = supabaseAdmin
+          .from("payments")
+          .select("id, request_id, release_due_at")
+          .is("released_at", null)
+          .not("release_due_at", "is", null)
+          .lte("release_due_at", ahora)
+          .order("release_due_at", { ascending: true })
+          .order("id", { ascending: true });
+        const { data, error } = offset === 0
+          ? await query.limit(pageSize)
+          : await query.range(offset, offset + pageSize - 1);
+        if (error || !data) throw new Error("No se pudieron consultar los pagos pendientes.");
+        pendingOriginalPayments += data.length;
+        scanPayments = data.length === pageSize;
+        for (const row of data) candidates.add(row.request_id);
+      }
 
-      return NextResponse.json(
-        {
-          success: false,
-          error:
-            duePaymentsError.message,
-        },
-        { status: 500 }
-      );
+      if (scanChanges) {
+        const query = supabaseAdmin
+          .from("change_orders")
+          .select("id, request_id")
+          .eq("status", "accepted")
+          .eq("payment_status", "paid")
+          .eq("refunded_amount", 0)
+          .is("stripe_refund_id", null)
+          .is("refunded_at", null)
+          .is("released_at", null)
+          .order("id", { ascending: true });
+        const { data, error } = offset === 0
+          ? await query.limit(pageSize)
+          : await query.range(offset, offset + pageSize - 1);
+        if (error || !data) throw new Error("No se pudieron consultar los cambios pendientes.");
+        pendingChangeOrders += data.length;
+        scanChanges = data.length === pageSize;
+        for (const row of data) candidates.add(row.request_id);
+      }
+
+      // Los reclamos no consumen cupo. procesarLiberacion vuelve a verificarlos.
+      const ids = [...candidates].filter(id => id && !selected.has(id));
+      if (!ids.length) continue;
+      const { data: claims, error } = await supabaseAdmin
+        .from("job_claims")
+        .select("request_id")
+        .in("request_id", ids)
+        .in("status", ["open", "reviewing", "in_review"]);
+      if (error || !claims) throw new Error("No se pudieron verificar las retenciones.");
+      const held = new Set(claims.map(claim => claim.request_id));
+      for (const id of ids) {
+        if (!held.has(id)) selected.add(id);
+        if (selected.size === batchSize) break;
+      }
     }
-
-    const {
-      data: pendingChangeOrders,
-      error: pendingChangeOrdersError,
-    } = await supabaseAdmin
-      .from("change_orders")
-      .select(`
-        id,
-        request_id,
-        payment_status,
-        status,
-        stripe_transfer_id,
-        released_at
-      `)
-      .eq("status", "accepted")
-      .eq("payment_status", "paid")
-      .eq("refunded_amount", 0)
-      .is("stripe_refund_id", null)
-      .is("refunded_at", null)
-      .is("released_at", null)
-      .limit(50);
-
-    if (pendingChangeOrdersError) {
-      console.error(
-        "Error buscando Change Orders pendientes de liberar:",
-        pendingChangeOrdersError
-      );
-
-      return NextResponse.json(
-        {
-          success: false,
-          error:
-            pendingChangeOrdersError.message,
-        },
-        { status: 500 }
-      );
-    }
-
-    const requestIds =
-      Array.from(
-        new Set([
-          ...(duePayments || [])
-            .filter(
-              (payment) =>
-                !payment.released_at
-            )
-            .map(
-              (payment) =>
-                payment.request_id
-            ),
-
-          ...(pendingChangeOrders || [])
-            .map(
-              (changeOrder) =>
-                changeOrder.request_id
-            ),
-        ])
-      ).slice(0, 25);
+    const requestIds = Array.from(selected);
 
     const resultados: Array<{
       requestId: string;
@@ -1106,14 +1078,8 @@ export async function GET(
       success: true,
       checked:
         requestIds.length,
-      pendingOriginalPayments:
-        (duePayments || []).filter(
-          (payment) =>
-            !payment.released_at
-        ).length,
-      pendingChangeOrders:
-        pendingChangeOrders?.length ||
-        0,
+      pendingOriginalPayments,
+      pendingChangeOrders,
       results: resultados,
     });
   } catch (error) {
