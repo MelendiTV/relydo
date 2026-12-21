@@ -223,9 +223,19 @@ async function cancellationSources({ requestId, paymentId, sources, refundAmount
   return result;
 }
 
-async function executeCancellationPlan(requestId: string, sources: PlanSources, baselineRefundedAmount?: number) {
+async function restoreCredit(requestId: string, checkout: string, checkOnly: boolean) {
+  const { data, error } = await supabaseAdmin.rpc("restore_cancelled_referral_credit", {
+    p_request_id: requestId, p_checkout_id: checkout, p_check_only: checkOnly,
+  });
+  if (error || data !== true) throw new FinancialGuardError(checkOnly
+    ? "No se puede garantizar la restitución del crédito. Cancelación detenida."
+    : "Restitución pendiente de conciliación. No repitas el pago.");
+}
+
+async function executeCancellationPlan(requestId: string, sources: PlanSources, baselineRefundedAmount?: number, restoreCheckout?: string) {
   const plan = await financialPlan(stripe, sources);
   const decision = baselineRefundedAmount === undefined ? { plan } : { plan, baselineRefundedAmount };
+  if (restoreCheckout) Object.assign(decision, { restoreCheckout });
   await reserveJobResolution(supabaseAdmin, requestId, "customer_cancel", decision, stripe);
   const transfers: string[] = [], refunds: string[] = [];
   // Preserve compensation-before-refund ordering using the same reserved entries.
@@ -243,6 +253,26 @@ async function executeCancellationPlan(requestId: string, sources: PlanSources, 
     }
   }
   return { transfers, refunds };
+}
+
+async function cancellationTerms(reservationId: string | null, requestId: string, customerId: string) {
+  let query = supabaseAdmin.from("referral_credit_checkouts").select("id,snapshot")
+    .eq("request_id", requestId).eq("customer_id", customerId).eq("state", "consumed");
+  if (reservationId) query = query.eq("id", reservationId);
+  const { data, error } = await query.maybeSingle();
+  if (error || (reservationId && !data) || (data && !data.snapshot)) {
+    throw new FinancialGuardError("No se pudo acreditar la política de cancelación.");
+  }
+  const snapshot = data?.snapshot;
+  if (!snapshot || snapshot.cancel_policy === undefined) return null;
+  if (snapshot.cancel_policy !== "v2") throw new FinancialGuardError("Política desconocida.");
+  function bp(raw: unknown) {
+    if (typeof raw !== "string" || !/^\d{1,5}$/.test(raw) || Number(raw) > 10000) {
+      throw new FinancialGuardError("Porcentaje de cancelación inválido.");
+    }
+    return Number(raw);
+  }
+  return { travel: bp(snapshot.cancel_travel_bp), arrived: bp(snapshot.cancel_arrived_bp), pro: bp(snapshot.cancel_pro_bp) };
 }
 
 export async function POST(request: NextRequest) {
@@ -317,7 +347,8 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (!reason) {
+    const preview = body.preview === true;
+    if (!preview && !reason) {
       return NextResponse.json(
         {
           error: "Debes indicar el motivo de la cancelación.",
@@ -377,8 +408,21 @@ export async function POST(request: NextRequest) {
     if (serviceRequest.status === "in_progress" && serviceRequest.job_stage === "working") {
       throw new FinancialGuardError("El trabajo ya fue iniciado. Debe gestionarse mediante un reclamo.");
     }
+    // The browser cannot select the responsible party or supply amounts.
+    const quote = (details: Record<string, unknown>, requireConfirmation: boolean) => {
+      const summary = { requestId, stage: serviceRequest.job_stage || serviceRequest.status, ...details };
+      if (preview) return NextResponse.json({ summary });
+      if ((requireConfirmation || body.summary !== undefined) &&
+          JSON.stringify(body.summary) !== JSON.stringify(summary)) {
+        throw new FinancialGuardError("Las condiciones cambiaron. Revisa de nuevo la cancelación.");
+      }
+      return null;
+    };
     const previousResolution = await readJobResolution(supabaseAdmin, requestId, "customer_cancel");
     let ownRefunds: OwnRefund[] = [];
+    if (preview && (previousResolution || serviceRequest.status === "cancelled")) {
+      throw new FinancialGuardError("Ya existe una resolución. Comprueba su estado antes de continuar.");
+    }
     if (previousResolution) {
       // This only recovers receipts; it cannot create or replace a legacy plan.
       await reserveJobResolution(supabaseAdmin, requestId, "customer_cancel", previousResolution.decision, stripe);
@@ -403,6 +447,9 @@ export async function POST(request: NextRequest) {
     p_request_id: requestId, p_owner: "customer_cancel",
   });
   if (settleError || !settled?.settled) throw new FinancialGuardError("La cancelación conserva pasos pendientes de conciliación.");
+  if (previousResolution.decision?.restoreCheckout) {
+    await restoreCredit(requestId, previousResolution.decision.restoreCheckout, false);
+  }
   const now = new Date().toISOString();
 
   const { error: recoveryReassignmentError } =
@@ -460,10 +507,8 @@ export async function POST(request: NextRequest) {
     // Ahora puede existir crédito retenido porque uno o varios Pros
     // liberaron el trabajo.
     //
-    // Política RELYDO para open_after_provider_release:
-    // - NO aplicamos penalización de cancelación al cliente.
-    // - El service fee original de RELYDO NO es reembolsable.
-    // - Reembolsamos únicamente el importe del trabajo que siga vivo.
+    // Only an active reassignment proves provider release. Return all remaining
+    // cash for new contracts. Historical bookings retain their accepted fee.
     // ======================================================
 
     if (serviceRequest.status === "open") {
@@ -501,6 +546,8 @@ export async function POST(request: NextRequest) {
         if (error || payments?.length) {
           throw new FinancialGuardError("El trabajo abierto tiene un pago sin crédito de reasignación verificable. Requiere conciliación explícita.");
         }
+        const response = quote({ kind: "unpaid", refund: 0 }, false);
+        if (response) return response;
         await executeCancellationPlan(requestId, []);
         const { error: cancelError } =
           await supabaseUser.rpc("cancel_job", {
@@ -589,8 +636,7 @@ export async function POST(request: NextRequest) {
       let customerRefundAmount = 0;
       let stripeRefundIds: string[] = [];
 
-      // El service fee que conserva RELYDO es el del pago ORIGINAL
-      // del cliente, no el fee de un reemplazo posterior.
+      // Load the original paid contract even if the most recent provider changed.
       const {
         data: originalEconomicPayment,
         error: originalEconomicPaymentError,
@@ -598,12 +644,15 @@ export async function POST(request: NextRequest) {
         .from("payments")
         .select(`
           id,
+          referral_credit_reservation_id,
+          referral_credit_applied,
           job_amount,
           customer_fee_amount,
           customer_total_amount
         `)
         .eq("request_id", requestId)
         .eq("customer_id", user.id)
+        .not("paid_at", "is", null)
         .order("created_at", { ascending: true })
         .limit(1)
         .maybeSingle();
@@ -629,13 +678,17 @@ export async function POST(request: NextRequest) {
         originalEconomicPayment.customer_total_amount
       );
 
-      const originalServiceFeeAmount = dinero(
+      const terms = await cancellationTerms(originalEconomicPayment.referral_credit_reservation_id, requestId, user.id);
+      const restoreCheckout = terms && Number(originalEconomicPayment.referral_credit_applied) > 0
+        ? originalEconomicPayment.referral_credit_reservation_id : undefined;
+      const originalServiceFeeAmount = terms ? 0 : dinero(
         originalEconomicPayment.customer_fee_amount ??
           Math.max(
             0,
             originalEconomicTotal - originalJobAmount
           )
       );
+      if (restoreCheckout) await restoreCredit(requestId, restoreCheckout, true);
 
       if (
         !Number.isFinite(originalJobAmount) ||
@@ -655,6 +708,12 @@ export async function POST(request: NextRequest) {
         );
       }
 
+      const refundPreview = (refund: number) => {
+        if (!Number.isFinite(refund) || refund < 0) throw new FinancialGuardError("Saldo no verificable.");
+        return quote({ kind: "provider_release", paymentId: originalPayment.id,
+          refund, retained: originalServiceFeeAmount,
+          credit: restoreCheckout ? Number(originalEconomicPayment.referral_credit_applied) : 0 }, !!terms);
+      };
       if (liveSources.length > 0) {
         customerRefundAmount = dinero(
           Math.max(
@@ -663,9 +722,11 @@ export async function POST(request: NextRequest) {
           )
         );
 
+        const response = refundPreview(customerRefundAmount);
+        if (response) return response;
         const sources = await cancellationSources({ requestId, paymentId: originalPayment.id, sources: liveSources,
           refundAmount: customerRefundAmount, stage: "open_after_provider_release", reason });
-        stripeRefundIds = (await executeCancellationPlan(requestId, sources)).refunds;
+        stripeRefundIds = (await executeCancellationPlan(requestId, sources, undefined, restoreCheckout)).refunds;
       } else {
         if (!originalPayment.provider_payment_id) {
           return NextResponse.json(
@@ -707,13 +768,15 @@ export async function POST(request: NextRequest) {
           )
         );
 
+        const response = refundPreview(customerRefundAmount);
+        if (response) return response;
         const sources: PlanSources = customerRefundAmount > 0 ? [{ key: `payment:${originalPayment.id}`,
           paymentIntentId: originalPayment.provider_payment_id, refund: {
             payment_intent: originalPayment.provider_payment_id, amount: cents(customerRefundAmount), reason: "requested_by_customer",
             metadata: { request_id: requestId, payment_id: String(originalPayment.id), cancellation_stage: "open_after_provider_release",
               cancellation_reason: reason, customer_refund_amount: customerRefundAmount.toFixed(2), payment_type: "customer_cancellation_open_credit_refund" },
           } }] : [];
-        stripeRefundIds = (await executeCancellationPlan(requestId, sources, alreadyRefunded)).refunds;
+        stripeRefundIds = (await executeCancellationPlan(requestId, sources, alreadyRefunded, restoreCheckout)).refunds;
 
         const now = new Date().toISOString();
 
@@ -773,6 +836,7 @@ export async function POST(request: NextRequest) {
         );
       }
 
+      if (restoreCheckout) await restoreCredit(requestId, restoreCheckout, false);
       const now = new Date().toISOString();
 
       const { error: closeReassignmentError } =
@@ -896,54 +960,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Política económica RELYDO:
-    // - Pro contratado pero aún no salió: 5% RELYDO.
-    // - En camino: 12.5% total = 5.5% Pro + 7% RELYDO.
-    // - Llegó: 23.5% total = 12% Pro + 11.5% RELYDO.
-    let penaltyPercent = 0;
-    let providerJobPercent = 0;
-    let relydoStagePercent = 0;
-
-    if (
-      serviceRequest.status === "in_progress" &&
-      !serviceRequest.job_stage
-    ) {
-      penaltyPercent = 5;
-      providerJobPercent = 0;
-      relydoStagePercent = 5;
-    }
-
-    if (serviceRequest.job_stage === "on_the_way") {
-      penaltyPercent = 12.5;
-      providerJobPercent = 5.5;
-      relydoStagePercent = 7;
-    }
-
-    if (serviceRequest.job_stage === "arrived") {
-      penaltyPercent = 23.5;
-      providerJobPercent = 12;
-      relydoStagePercent = 11.5;
-    }
-
-    if (
-      !Number.isFinite(penaltyPercent) ||
-      penaltyPercent < 0 ||
-      penaltyPercent > 100 ||
-      !Number.isFinite(providerJobPercent) ||
-      providerJobPercent < 0 ||
-      providerJobPercent > 100 ||
-      !Number.isFinite(relydoStagePercent) ||
-      relydoStagePercent < 0 ||
-      relydoStagePercent > 100
-    ) {
-      return NextResponse.json(
-        {
-          error:
-            "La configuración de cancelaciones no es válida.",
-        },
-        { status: 500 }
-      );
-    }
+    // Rates come from the original acceptance, not the current mutable settings.
 
     // ======================================================
     // 6. BUSCAR EL PAGO REAL
@@ -958,6 +975,7 @@ export async function POST(request: NextRequest) {
           offer_id,
           customer_id,
           provider_id,
+          referral_credit_reservation_id,
           job_amount,
           customer_fee_amount,
           customer_total_amount,
@@ -1133,17 +1151,29 @@ export async function POST(request: NextRequest) {
         Math.max(0, customerTotal - jobAmount)
     );
 
-    const penaltyAmount = dinero(
-      jobAmount * (penaltyPercent / 100)
-    );
-
-    const providerAwardAmount = dinero(
-      jobAmount * (providerJobPercent / 100)
-    );
-
-    const relydoStageAmount = dinero(
-      jobAmount * (relydoStagePercent / 100)
-    );
+    const terms = await cancellationTerms(payment.referral_credit_reservation_id, requestId, user.id);
+    const stage = serviceRequest.job_stage;
+    if (stage && stage !== "on_the_way" && stage !== "arrived") {
+      throw new FinancialGuardError("Etapa no verificable.");
+    }
+    const travel = stage === "on_the_way";
+    const arrived = stage === "arrived";
+    const jobCents = cents(jobAmount);
+    const rounded = (value: number, bp: number) => {
+      if (!Number.isSafeInteger(value * bp + 5000)) throw new FinancialGuardError("Importe fuera de rango.");
+      return Math.floor((value * bp + 5000) / 10000);
+    };
+    // Unversioned contracts retain the historical terms and independent rounding.
+    const penaltyBp = terms ? (travel ? terms.travel : arrived ? terms.arrived : 0)
+      : (travel ? 1250 : arrived ? 2350 : 500);
+    const penaltyPercent = penaltyBp / 100;
+    const penaltyCents = terms ? rounded(jobCents, penaltyBp) : cents(jobAmount * (penaltyPercent / 100));
+    const providerJobPercent = terms ? penaltyBp * terms.pro / 1000000 : (travel ? 5.5 : arrived ? 12 : 0);
+    const proCents = terms ? rounded(penaltyCents, terms.pro) : cents(jobAmount * (providerJobPercent / 100));
+    const penaltyAmount = penaltyCents / 100;
+    const providerAwardAmount = proCents / 100;
+    const relydoStageAmount = (terms ? penaltyCents - proCents :
+      cents(jobAmount * ((travel ? 7 : arrived ? 11.5 : 5) / 100))) / 100;
 
     // Promotional credit is not refundable cash. Keep the Pro compensation rule,
     // and fund refunds/RELYDO retention solely from the actual charge snapshot.
@@ -1176,6 +1206,14 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const previouslyReturned = esPagoReasignado ? 0 : baselineRefunded(payment.refunded_amount, payment.id);
+    if (!Number.isFinite(previouslyReturned) || previouslyReturned < 0 || previouslyReturned > customerRefundAmount) {
+      throw new FinancialGuardError("El reembolso previo no coincide con esta cancelación.");
+    }
+    const response = quote({ kind: "customer", paymentId: payment.id, paid: customerTotal,
+      fee: serviceFeeAmount, penaltyPercent, penalty: penaltyAmount, professional: providerAwardAmount,
+      retained: relydoCancellationAmount, previouslyReturned, refund: dinero(customerRefundAmount - previouslyReturned) }, !!terms);
+    if (response) return response;
     // ======================================================
     // 8. PREVALIDAR STRIPE CONNECT DEL PROFESIONAL
     // ======================================================
@@ -1248,10 +1286,7 @@ export async function POST(request: NextRequest) {
         destination: providerAccountId || "", currency: payment.currency || settings.currency || "usd",
         stage: serviceRequest.job_stage || "contracted", reason, penaltyPercent, providerPercent: providerJobPercent });
     } else {
-      previousRefunded = baselineRefunded(payment.refunded_amount, payment.id);
-      if (!Number.isFinite(previousRefunded) || previousRefunded < 0 || previousRefunded > customerRefundAmount) {
-        throw new FinancialGuardError("El reembolso previo no coincide con esta cancelación.");
-      }
+      previousRefunded = previouslyReturned;
       const refundRemaining = dinero(customerRefundAmount - previousRefunded);
       const intent = await stripe.paymentIntents.retrieve(payment.provider_payment_id!);
       const charge = typeof intent.latest_charge === "string" ? intent.latest_charge : intent.latest_charge?.id;

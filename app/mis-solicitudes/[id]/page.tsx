@@ -742,91 +742,11 @@ function nombreEstadoPagoCliente(
   return status;
 }
 
-function calcularCancelacionCliente(
-  solicitud: Solicitud,
-  payment: PaymentCalculation | null,
-  settings: PaymentSettings | null
-) {
-  const totalPagado = redondearDinero(
-    Number(payment?.customer_total_amount || 0)
-  );
-
-  const precioTrabajo = redondearDinero(
-    Number(payment?.job_amount || 0)
-  );
-
-  const serviceFee = redondearDinero(
-    Number(
-      payment?.customer_fee_amount ??
-        Math.max(0, totalPagado - precioTrabajo)
-    )
-  );
-
-  // Debe coincidir exactamente con /api/customer/cancel-job.
-  let penalidadPercent = 0;
-  let porcentajeProTrabajo = 0;
-  let porcentajeRelydoEtapa = 0;
-
-  if (
-    solicitud.status === "in_progress" &&
-    !solicitud.job_stage
-  ) {
-    penalidadPercent = 5;
-    porcentajeProTrabajo = 0;
-    porcentajeRelydoEtapa = 5;
-  }
-
-  if (
-    solicitud.status === "in_progress" &&
-    solicitud.job_stage === "on_the_way"
-  ) {
-    penalidadPercent = 12.5;
-    porcentajeProTrabajo = 5.5;
-    porcentajeRelydoEtapa = 7;
-  }
-
-  if (
-    solicitud.status === "in_progress" &&
-    solicitud.job_stage === "arrived"
-  ) {
-    penalidadPercent = 23.5;
-    porcentajeProTrabajo = 12;
-    porcentajeRelydoEtapa = 11.5;
-  }
-
-  const penalidad = redondearDinero(
-    precioTrabajo * (penalidadPercent / 100)
-  );
-
-  const profesional = redondearDinero(
-    precioTrabajo * (porcentajeProTrabajo / 100)
-  );
-
-  const relydoEtapa = redondearDinero(
-    precioTrabajo * (porcentajeRelydoEtapa / 100)
-  );
-
-  const relydo = redondearDinero(
-    serviceFee + relydoEtapa
-  );
-
-  // El service fee original no se reembolsa. El reembolso sale
-  // únicamente del precio del trabajo, igual que en el servidor.
-  const reembolso = redondearDinero(
-    Math.max(0, precioTrabajo - penalidad)
-  );
-
-  return {
-    totalPagado,
-    precioTrabajo,
-    serviceFee,
-    penalidadPercent,
-    penalidad,
-    profesional,
-    relydo,
-    reembolso,
-  };
-}
+type CancellationSummary = {
+  requestId: string; stage: string; refund: number;
+} & ({ kind: "unpaid" } | { kind: "provider_release"; credit: number; retained: number } |
+  { kind: "customer"; paid: number; previouslyReturned: number; fee: number; penaltyPercent: number;
+    penalty: number; professional: number; retained: number });
 
 
 function formatearHoraChat(
@@ -2387,6 +2307,51 @@ ${T("Al aceptar, continuarás al pago seguro de Stripe para pagar el monto adici
     CANCELAR SOLICITUD
   */
 
+  const [summary, setSummary] = useState<CancellationSummary | null>(null);
+
+  function cancellationText(q: CancellationSummary) {
+    const en = language === "en";
+    const usd = (n: number) => "$" + n.toFixed(2);
+    if (q.kind === "unpaid") return T("Cancelación sin penalidad");
+    const lines = q.kind === "provider_release" ? [
+      en ? "Provider released the job. No penalty." : "Trabajo liberado por el profesional. Sin penalización.",
+      (en ? "Promotional credit restored (not cash): " : "Crédito promocional a restituir (no efectivo): ") + usd(q.credit),
+    ] : [
+      ...(q.previouslyReturned ? [(en ? "Already refunded: " : "Ya reembolsado: ") + usd(q.previouslyReturned)] : []),
+      T("Total pagado") + ": " + usd(q.paid),
+      T("Tarifa de servicio RELYDO") + ": " + usd(q.fee) +
+        (en ? " (non-refundable unless required by law)" : " (no reembolsable salvo obligación legal)"),
+      T("Penalidad") + ": " + q.penaltyPercent.toFixed(2) + "% = " + usd(q.penalty),
+      T("Profesional") + ": " + usd(q.professional),
+    ];
+    return [...lines, "RELYDO: " + usd(q.retained), T("Reembolso al cliente") + ": " + usd(q.refund)].join("\n");
+  }
+
+  async function previewCancellation() {
+    if (!solicitud) return;
+    setSummary(null);
+    setCancelando(true);
+    try {
+      const session = (await supabase.auth.getSession()).data.session;
+      if (!session) throw new Error(T("No pudimos verificar tu sesión de cliente."));
+      const result = await fetch("/api/customer/cancel-job", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + session.access_token },
+        body: JSON.stringify({ requestId: solicitud.id, preview: true }),
+      });
+      const data = await result.json();
+      if (!result.ok || data.summary?.requestId !== solicitud.id) {
+        throw new Error(data.error || T("No se pudo cancelar la solicitud."));
+      }
+      setSummary(data.summary);
+      setMostrarCancelacion(true);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : T("No se pudo cancelar la solicitud."));
+    } finally {
+      setCancelando(false);
+    }
+  }
+
   async function cancelarSolicitud() {
     if (!solicitud) {
       return;
@@ -2415,30 +2380,9 @@ ${T("Al aceptar, continuarás al pago seguro de Stripe para pagar el monto adici
       return;
     }
 
-    const resumen =
-      calcularCancelacionCliente(
-        solicitud,
-        payment,
-        paymentSettings
-      );
-
-    let textoConfirmacion =
-      T("¿Confirmas que deseas cancelar esta solicitud? Esta acción no se puede deshacer.");
-
-    if (
-      solicitud.status === "in_progress" &&
-      payment
-    ) {
-      textoConfirmacion =
-        `${T("¿Confirmas la cancelación?")}\n\n` +
-        `${T("Total pagado")}: $${resumen.totalPagado.toFixed(2)}\n` +
-        `${T("Tarifa de servicio RELYDO")}: $${resumen.serviceFee.toFixed(2)}\n` +
-        `${T("Penalidad")}: ${resumen.penalidadPercent.toFixed(2)}% = $${resumen.penalidad.toFixed(2)}\n` +
-        `${T("Profesional")}: $${resumen.profesional.toFixed(2)}\n` +
-        `RELYDO: $${resumen.relydo.toFixed(2)}\n` +
-        `${T("Reembolso al cliente")}: $${resumen.reembolso.toFixed(2)}\n\n` +
-        T("Esta acción no se puede deshacer.");
-    }
+    if (!summary || summary.requestId !== solicitud.id) return;
+    const textoConfirmacion = [T("¿Confirmas la cancelación?"), cancellationText(summary),
+      T("Esta acción no se puede deshacer.")].join("\n\n");
 
     const confirmar =
       window.confirm(
@@ -2480,6 +2424,7 @@ ${T("Al aceptar, continuarás al pago seguro de Stripe para pagar el monto adici
                 `Bearer ${sessionData.session.access_token}`,
             },
             body: JSON.stringify({
+              summary,
               requestId:
                 solicitud.id,
               reason:
@@ -2492,6 +2437,8 @@ ${T("Al aceptar, continuarás al pago seguro de Stripe para pagar el monto adici
         await response.json();
 
       if (!response.ok) {
+        setMostrarCancelacion(false);
+        setSummary(null);
         throw new Error(
           data?.error ||
             T("No se pudo cancelar la solicitud.")
@@ -3505,13 +3452,6 @@ ${T("Al aceptar, continuarás al pago seguro de Stripe para pagar el monto adici
         "in_progress" &&
       solicitud.job_stage !==
         "working"
-    );
-
-  const resumenCancelacion =
-    calcularCancelacionCliente(
-      solicitud,
-      payment,
-      paymentSettings
     );
 
   const canceladoPorRelydo =
@@ -4745,12 +4685,11 @@ ${T("Al aceptar, continuarás al pago seguro de Stripe para pagar el monto adici
 
                 <button
                   type="button"
+                  disabled={cancelando}
                   onClick={() => {
-                    setMostrarCancelacion(
-                      true
-                    );
                     setError("");
                     setMensaje("");
+                    void previewCancellation();
                   }}
                   className="shrink-0 rounded-xl border-2 border-red-600 bg-white px-5 py-3 font-extrabold text-red-700 hover:bg-red-50"
                 >
@@ -4831,57 +4770,10 @@ ${T("Al aceptar, continuarás al pago seguro de Stripe para pagar el monto adici
                     {T("Resumen de la cancelación")}
                   </p>
 
-                  {solicitud.status === "open" ? (
-                    <div className="mt-3 rounded-xl bg-white p-4">
-                      <p className="font-extrabold text-emerald-700">
-                        {T("Cancelación sin penalidad")}
-                      </p>
-                      <p className="mt-1 text-sm text-slate-600">
-                        {T("Esta solicitud todavía no tiene un trabajo pagado en progreso.")}
-                      </p>
-                    </div>
-                  ) : payment ? (
-                    <div className="mt-4 space-y-3 rounded-xl bg-white p-4">
-                      <div className="flex items-center justify-between gap-4">
-                        <span className="text-slate-600">{T("Total pagado")}</span>
-                        <strong className="text-slate-900">
-                          ${resumenCancelacion.totalPagado.toFixed(2)}
-                        </strong>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-4">
-                        <span className="text-slate-600">
-                          {T("Tarifa de servicio RELYDO")}
-                        </span>
-                        <strong className="text-slate-900">
-                          ${resumenCancelacion.serviceFee.toFixed(2)}
-                        </strong>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-4">
-                        <span className="text-slate-600">
-                          {T("Penalidad")}
-                        </span>
-                        <strong className="text-red-700">
-                          -${resumenCancelacion.penalidad.toFixed(2)}
-                        </strong>
-                      </div>
-
-                      <div className="border-t border-slate-200 pt-3">
-                        <div className="flex items-center justify-between gap-4">
-                          <span className="font-black text-slate-900">
-                            {T("Reembolso al cliente")}
-                          </span>
-                          <strong className="text-xl text-emerald-700">
-                            ${resumenCancelacion.reembolso.toFixed(2)}
-                          </strong>
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm font-bold text-amber-800">
-                      {T("No encontramos el pago de este trabajo. Actualiza la página antes de cancelar.")}
-                    </div>
+                  {summary && summary.requestId === solicitud.id && (
+                    <p className="mt-3 whitespace-pre-line rounded-xl bg-white p-4 font-bold text-slate-900">
+                      {cancellationText(summary)}
+                    </p>
                   )}
                 </div>
 
@@ -4912,7 +4804,7 @@ ${T("Al aceptar, continuarás al pago seguro de Stripe para pagar el monto adici
                     }
                     disabled={
                       cancelando ||
-                      !motivoCancelacion
+                      !summary || summary.requestId !== solicitud.id || !motivoCancelacion.trim()
                     }
                     className="rounded-xl bg-red-600 px-5 py-3 font-extrabold text-white hover:bg-red-700 disabled:opacity-50"
                   >

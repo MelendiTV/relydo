@@ -71,7 +71,7 @@ async function setupJob(status='completed',stage=null) {
 }
 function endpoint(kind='release', automatic='enabled') {
  const state={transfers:[],refunds:[],calls:[],writes:[],intentReads:[],failReceipt:false,failCancel:false,failPaymentSave:false,failLedger:false,
-  rows:{payments:[{id:paymentId,request_id:job,customer_id:customer,provider_id:provider,provider_net_amount:90,
+  rows:{referral_credit_checkouts:[],payments:[{id:paymentId,request_id:job,customer_id:customer,provider_id:provider,provider_net_amount:90,
    paid_at:'2019-12-31T00:00:00Z',job_amount:100,customer_total_amount:110,customer_fee_amount:10,refunded_amount:0,currency:'usd',status:'paid',
    payment_provider:'stripe',provider_payment_id:'pi_base',release_due_at:'2020-01-01T00:00:00Z',created_at:'2020-01-01',updated_at:'2020-01-01'}],
    provider_profiles:[{user_id:provider,stripe_account_id:'acct_fake'}],provider_active_sessions:[{user_id:provider,session_id:'session'}],
@@ -137,8 +137,56 @@ function endpoint(kind='release', automatic='enabled') {
    throw Error('Unexpected dependency '+name);
   }});
  const token='x.'+Buffer.from(JSON.stringify({session_id:'session'})).toString('base64url')+'.x';
- return {state,db,stripe,cron:()=>routeModule.exports.GET({headers:{get:()=>'Bearer fake-cron'}}),run:()=>routeModule.exports.POST({headers:{get:()=>`Bearer ${token}`},json:async()=>({requestId:job,reason:'test cancellation'})})};
+ return {state,db,stripe,cron:()=>routeModule.exports.GET({headers:{get:()=>'Bearer fake-cron'}}),run:(extra={})=>routeModule.exports.POST({headers:{get:()=>`Bearer ${token}`},json:async()=>({requestId:job,reason:'test cancellation',...extra})})};
 }
+
+function versionedCancellation() {
+ const f=endpoint('cancel');
+ Object.assign(f.state.rows.payments[0],{customer_total_amount:105,customer_fee_amount:5,referral_credit_reservation_id:job});
+ f.state.received=10500;
+ f.state.rows.referral_credit_checkouts.push({id:job,customer_id:customer,request_id:job,state:'consumed',
+  snapshot:{cancel_policy:'v2',cancel_travel_bp:'1000',cancel_arrived_bp:'2000',cancel_pro_bp:'8000'}});
+ return f;
+}
+for(const [stage,refund,pro,platform] of [[null,100,0,5],['on_the_way',90,8,7],['arrived',80,16,9]]) {
+ test('P07 accepted terms and confirmation '+stage,async()=>{
+  await setupJob('in_progress',stage);
+  const f=versionedCancellation(), preview=await f.run({preview:true}), summary=preview.body.summary;
+  assert.equal(preview.status,200,JSON.stringify(preview));
+  assert.deepEqual([summary.refund,summary.professional,summary.retained],[refund,pro,platform]);
+  assert.equal((await f.run({summary:{...summary,refund:999}})).status,409);
+  assert.equal(f.state.writes.length+f.state.transfers.length+f.state.refunds.length,0);
+  const result=await f.run({summary});assert.equal(result.status,200,JSON.stringify(result));
+  await f.run({summary});
+  assert.equal(f.state.refunds.length,1);assert.equal(f.state.transfers.length,pro?1:0);
+ });
+}
+test('P07 round penalty once, allocate residual cent and never refund promotional credit as cash',async()=>{
+ await setupJob('in_progress','on_the_way');const f=versionedCancellation();
+ Object.assign(f.state.rows.payments[0],{job_amount:100.05,customer_total_amount:105.05,customer_charge_amount:102.05,referral_credit_applied:3});
+ const q=(await f.run({preview:true})).body.summary;
+ assert.deepEqual([q.penalty,q.professional,q.retained,q.refund],[10.01,8.01,7,87.04]);
+});
+test('P07 provider release refunds the fee once',async()=>{
+ await setupJob('open');await pg.query("insert into public.payment_reassignments(id,request_id,status,original_payment_id) values($1,$2,'available',$3)",[reassignmentId,job,paymentId]);
+ const f=versionedCancellation(), summary=(await f.run({preview:true})).body.summary;
+ assert.equal(summary.refund,105);assert.equal(summary.retained,0);
+ assert.equal((await f.run({summary})).status,200);assert.equal(f.state.refunds.length,1);
+});
+test('P07 terms are those accepted, even if the current rates change',async()=>{
+ await setupJob('in_progress','arrived');const f=versionedCancellation();
+ f.state.rows.referral_credit_checkouts[0].snapshot.cancel_arrived_bp='1500';
+ const q=(await f.run({preview:true})).body.summary;
+ assert.deepEqual([q.penalty,q.professional,q.retained,q.refund],[15,12,8,85]);
+});
+test('P07 missing credit restoration permission blocks provider refund before reservation',async()=>{
+ await setupJob('open');await pg.query("insert into public.payment_reassignments(id,request_id,status,original_payment_id) values($1,$2,'available',$3)",[reassignmentId,job,paymentId]);
+ const f=versionedCancellation();
+ Object.assign(f.state.rows.payments[0],{referral_credit_applied:3,customer_charge_amount:102});
+ assert.equal((await f.run({preview:true})).status,409);
+ assert.ok(f.state.calls.some(([name])=>name==='restore_cancelled_referral_credit'));
+ assert.equal(f.state.writes.length+f.state.refunds.length+f.state.transfers.length,0);
+});
 
 test('caller release -> helper -> SQL reserves full base plan and creates exactly one simulated transfer',async()=>{
  await setupJob();const f=endpoint();const result=await f.run();assert.equal(result.status,200,JSON.stringify(result));

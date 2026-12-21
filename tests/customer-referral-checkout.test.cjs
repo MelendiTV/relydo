@@ -157,3 +157,33 @@ test('reassignment holds actual cash only and does not reintroduce consumed prom
  assert.equal(await balance(),0);await pg.exec('update payment_reassignments set available_credit=105');
  assert.equal(Number((await query('select available_credit from payment_reassignments')).rows[0].available_credit),90);
 });
+
+
+test('P07 consumed credit: provider release, confirmed plan, one non-cash return on retry',async()=>{
+ await pg.exec(`
+  create function auth.role() returns text language sql as $$select 'service_role'::text$$;
+  create function co_lock_job(uuid) returns void language sql as $$select$$;
+  alter table payment_reassignments add column request_id uuid;
+  create table job_financial_resolutions(request_id uuid,owner text,decision jsonb,plan jsonb);
+  create function settle_job_financial_resolution(uuid,text) returns jsonb language sql as
+   $$select jsonb_build_object('settled',current_setting('fixture.confirmed',true)='yes')$$;
+ `);
+ await pg.exec(fs.readFileSync('supabase/migrations/202612220001_restore_cancelled_referral_credit.sql','utf8'));
+ const r=await reserve(true,10,20,{...snapshot(),cancel_policy:'v2'});
+ await attach(r);await pay(r,{paid_at:new Date().toISOString()});
+ const before=await balance();
+ await query("insert into payment_reassignments(request_id,status) values($1,'available')",[id(10)]);
+ const restore=async check=>(await query('select restore_cancelled_referral_credit($1,$2,$3) ok',[id(10),r.id,check])).rows[0].ok;
+ assert.equal(await restore(true),true);
+ await assert.rejects(restore(false),/INVALID_CANCELLED_CREDIT/);
+ await query("update service_requests set status='cancelled' where id=$1",[id(10)]);
+ await query("insert into job_financial_resolutions values($1,'customer_cancel',$2,$3)",[id(10),JSON.stringify({restoreCheckout:r.id}),JSON.stringify([{kind:'refund'}])]);
+ await assert.rejects(restore(false),/UNSETTLED_CANCELLATION/);
+ assert.equal(await balance(),before);
+ await pg.exec("set fixture.confirmed='yes'");
+ assert.equal(await restore(false),true);assert.equal(await restore(false),true);
+ assert.equal(await balance(),before+Number(r.amount_cents));
+ await pg.exec('set role authenticated');
+ await assert.rejects(restore(false),/permission denied/);
+ await pg.exec('reset role');
+});

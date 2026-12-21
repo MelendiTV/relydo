@@ -619,7 +619,7 @@ export default function ConfiguracionFinancieraPage() {
                   </div>
 
                   <div className="mt-5 rounded-xl bg-slate-50 p-4 text-sm font-semibold leading-6 text-slate-600">
-                    Contratado: cancelación gratis · Trabajo iniciado: no se cancela, pasa a reclamo · El resto de la penalidad corresponde a RELYDO.
+                    Antes del desplazamiento: 0 % de penalización. La tarifa de servicio no se devuelve salvo obligación legal. Si el servicio se cancela definitivamente por responsabilidad del profesional o de RELYDO, se devuelve el efectivo pagado, incluida la tarifa. El crédito promocional no se convierte en efectivo. Los porcentajes se fijan al contratar. Trabajo iniciado: se gestiona por reclamo.
                   </div>
                 </div>
 

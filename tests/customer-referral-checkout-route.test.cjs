@@ -4,7 +4,8 @@ function fixture(balance=1500) {
  const state={reservation:null,created:[],keys:[],rpcCalls:[]};
  const job={id:'job1',customer_id:'customer1',status:'open',preferred_provider_id:null,title:'Repair'};
  const offer={id:'offer1',request_id:'job1',professional_id:'pro1',price:20,status:'pending'};
- const settings={id:'settings1',provider_commission_percent:10,customer_service_fee_percent:5,currency:'USD',active:true};
+ const settings={id:'settings1',provider_commission_percent:10,customer_service_fee_percent:5,currency:'USD',active:true,
+  customer_cancel_on_the_way_percent:10,customer_cancel_arrived_percent:20,cancellation_provider_percent:80};
  const db={from(table){const row=table==='service_requests'?job:table==='offers'?offer:table==='payment_settings'?settings:table==='provider_profiles'?{business_name:'Pro'}:table==='profiles'?{role:'customer'}:null;const q={select:()=>q,eq:()=>q,in:()=>q,order:()=>q,limit:()=>q,maybeSingle:async()=>({data:row,error:null}),then(resolve){return Promise.resolve({data:table==='referral_credit_checkouts'?(state.reservation?[state.reservation]:[]):row,error:null}).then(resolve);}};return q;},rpc:async(name,args)=>{
   state.rpcCalls.push(name);
   if(name==='reserve_referral_checkout') {
@@ -32,6 +33,7 @@ function fixture(balance=1500) {
 for(const use of [true,false]) test(`real checkout ${use?'opt in':'opt out'} ignores frontend amounts and freezes server prices`,async()=>{
  const f=fixture();const response=await f.run({useReferralCredit:use,referralCreditApplied:99999,referral_credit_applied:99999,professionalPrice:1,total:0,serviceFee:0});assert.equal(response.status,200);
  const params=f.state.created[0];assert.equal(params.line_items[0].price_data.unit_amount,use?1800:2100);
+ assert.deepEqual(['cancel_policy','cancel_travel_bp','cancel_arrived_bp','cancel_pro_bp'].map(k=>params.metadata[k]),['v2','1000','2000','8000']);
  assert.equal(params.metadata.professional_price,'20.00');assert.equal(params.metadata.provider_net_amount,'18.00');assert.equal(params.metadata.provider_commission_amount,'2.00');
  assert.equal(params.payment_intent_data.metadata.customer_total,'21.00');assert.equal(Number(params.metadata.referral_credit_applied),use?3:0);
  assert.equal(f.state.keys[0],'referral-checkout:reservation1:session');

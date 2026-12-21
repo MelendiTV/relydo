@@ -345,7 +345,7 @@ export async function POST(request: NextRequest) {
     } = await supabaseAdmin
       .from("payment_settings")
       .select(
-        "id, provider_commission_percent, customer_service_fee_percent, currency, active"
+        "id, provider_commission_percent, customer_service_fee_percent, currency, active, customer_cancel_on_the_way_percent, customer_cancel_arrived_percent, cancellation_provider_percent"
       )
       .eq("active", true)
       .order("created_at", {
@@ -1616,7 +1616,18 @@ export async function POST(request: NextRequest) {
     // ============================================================
 
     const useReferralCredit = body?.useReferralCredit === true;
+    // Freeze the terms in the existing immutable checkout snapshot. Never reprice a retry.
+    function basisPoints(value: unknown) {
+      if (!validRate(value) || Math.abs(Number(value) * 100 - Math.round(Number(value) * 100)) > 1e-8) {
+        throw new Error("Configuración de cancelación no válida.");
+      }
+      return String(Math.round(Number(value) * 100));
+    }
     const metadata: Record<string, string> = {
+      cancel_policy: "v2",
+      cancel_travel_bp: basisPoints(paymentSettings.customer_cancel_on_the_way_percent),
+      cancel_arrived_bp: basisPoints(paymentSettings.customer_cancel_arrived_percent),
+      cancel_pro_bp: basisPoints(paymentSettings.cancellation_provider_percent),
       payment_type: "initial_job", payment_flow: paymentFlow === "payment_sheet" ? "payment_sheet" : "web",
       request_id: requestId, offer_id: offerId, customer_id: auth.user.id,
       professional_id: String(offer.professional_id), payment_settings_id: String(paymentSettings.id),
