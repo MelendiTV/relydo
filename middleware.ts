@@ -14,6 +14,11 @@ export function middleware(
   const pathname =
     request.nextUrl.pathname;
 
+  if (/^\/api\/(?:admin\/claims\/resolve|change-orders|checkout|customer\/(?:cancel-job|referral-credit)|mobile\/payment-methods|payments\/release|provider\/screening|stripe)(?:\/|$)/.test(pathname)
+    && !process.env.STRIPE_SECRET_KEY?.startsWith("sk_test_")) {
+    return NextResponse.json({ error: "Stripe Sandbox required." }, { status: 503 });
+  }
+
   const esAdminSubdomain =
     host ===
       "admin.relydo.co" ||

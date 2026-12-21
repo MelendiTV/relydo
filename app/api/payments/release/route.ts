@@ -90,6 +90,27 @@ function unauthorized(message = "No autorizado.") {
   );
 }
 
+type ReleaseBase = {
+  status: string; paid_at: string | null; refunded_at: string | null;
+  refunded_amount: number | null; cancellation_processed_at: string | null;
+  released_at: string | null; stripe_transfer_id: string | null;
+  provider_net_amount: number | null; payment_provider: string; currency: string;
+};
+
+function consistentBase(p: ReleaseBase) {
+  if (p.payment_provider !== "stripe" || p.currency?.toLowerCase() !== "usd" ||
+      !p.paid_at || !Number.isFinite(Date.parse(p.paid_at)) ||
+      p.refunded_amount == null || Number(p.refunded_amount) !== 0 ||
+      p.refunded_at != null || p.cancellation_processed_at != null ||
+      p.provider_net_amount == null || !Number.isFinite(Number(p.provider_net_amount)) ||
+      Number(p.provider_net_amount) < 0) return false;
+  if (p.status === "paid_out") {
+    return !!p.released_at && (Number(p.provider_net_amount) === 0 || !!p.stripe_transfer_id);
+  }
+  return ["paid", "ready_for_payout"].includes(p.status) &&
+    p.released_at == null && p.stripe_transfer_id == null;
+}
+
 async function procesarLiberacion({
   requestId,
   expectedProviderId,
@@ -238,6 +259,7 @@ async function procesarLiberacion({
         status,
         payment_provider,
         provider_payment_id,
+        paid_at, refunded_amount, refunded_at, cancellation_processed_at, customer_total_amount,
         referral_credit_reservation_id, customer_charge_amount,
         completed_at,
         release_due_at,
@@ -254,6 +276,7 @@ async function procesarLiberacion({
       .order("updated_at", {
         ascending: false,
       })
+      .order("id", { ascending: false })
       .limit(1)
       .maybeSingle();
 
@@ -284,6 +307,14 @@ async function procesarLiberacion({
   // liberado. Puede existir uno o más Change Orders pagados que
   // todavía necesiten su propia transferencia al profesional.
   // ============================================================
+
+  if (payment.provider_net_amount == null) {
+    return { success: false, status: 400, error: "Falta el importe neto del profesional." };
+  }
+  if (!consistentBase(payment)) {
+    return { success: false, status: 409, reason: "reconciliation_required",
+      error: "El pago no acredita un estado liberable. Requiere revisión." };
+  }
 
   const pagoOriginalYaLiberado =
     Boolean(
@@ -630,8 +661,29 @@ async function procesarLiberacion({
       if (amount === 0) return;
       const intent = await stripe.paymentIntents.retrieve(paymentIntentId);
       const charge = typeof intent.latest_charge === "string" ? intent.latest_charge : intent.latest_charge?.id;
-      if (metadata.change_order_id) {
-        if (!charge) throw new FinancialGuardError("Falta el cargo del Change Order.");
+      if (!charge || intent.status !== "succeeded" || intent.currency !== "usd" || intent.livemode !== false) {
+        throw new FinancialGuardError("Falta confirmar el cargo de prueba.");
+      }
+      if (metadata.payment_type === "original") {
+        const expected = payment.referral_credit_reservation_id ? payment.customer_charge_amount : payment.customer_total_amount;
+        if (expected == null || intent.amount_received !== Math.round(Number(expected) * 100) ||
+            intent.amount_received < Math.round(amount * 100)) {
+          throw new FinancialGuardError("El cargo base requiere conciliación.");
+        }
+      }
+      if (metadata.funding_source_id) {
+        // Reassigned funds can carry earlier refunds. Verify actual remaining cash.
+        const source = await stripe.charges.retrieve(charge);
+        const refunds = await stripe.refunds.list({ charge, limit: 100 });
+        if (source.id !== charge || !Number.isSafeInteger(intent.amount_received) ||
+            !Number.isSafeInteger(source.amount_refunded) || source.amount_refunded < 0 ||
+            source.refunded !== false || refunds.has_more ||
+            refunds.data.some(item => item.status !== "succeeded" || item.charge !== charge) ||
+            refunds.data.reduce((total, item) => total + item.amount, 0) !== source.amount_refunded ||
+            intent.amount_received - source.amount_refunded < Math.round(amount * 100)) {
+          throw new FinancialGuardError("Saldo de la fuente reasignada sin acreditar.");
+        }
+      } else {
         await assertChangeOrderChargeReleasable(stripe, charge);
       }
       sources.push({ key, paymentIntentId, transfer: {
@@ -961,6 +1013,9 @@ export async function GET(
       return unauthorized();
     }
 
+    if (process.env.RELYDO_AUTOMATIC_RELEASE !== "enabled") {
+      return NextResponse.json({ success: false, reason: "automatic_release_disabled" }, { status: 503 });
+    }
     await retryCustomerReferralAwards(supabaseAdmin, stripe);
 
     const ahora =
@@ -977,10 +1032,18 @@ export async function GET(
     // Seleccionar antes de liberar: las escrituras del lote no alteran el orden de lectura.
     for (let offset = 0; selected.size < batchSize && (scanPayments || scanChanges); offset += pageSize) {
       const candidates = new Set<string>();
+      const changes = new Set<string>();
       if (scanPayments) {
         const query = supabaseAdmin
           .from("payments")
           .select("id, request_id, release_due_at")
+          .in("status", ["paid", "ready_for_payout"])
+          .eq("payment_provider", "stripe")
+          .not("paid_at", "is", null)
+          .eq("refunded_amount", 0)
+          .is("refunded_at", null)
+          .is("cancellation_processed_at", null)
+          .is("stripe_transfer_id", null)
           .is("released_at", null)
           .not("release_due_at", "is", null)
           .lte("release_due_at", ahora)
@@ -998,9 +1061,11 @@ export async function GET(
       if (scanChanges) {
         const query = supabaseAdmin
           .from("change_orders")
-          .select("id, request_id")
+          .select("id, request_id, provider_id")
           .eq("status", "accepted")
           .eq("payment_status", "paid")
+          .not("stripe_payment_intent_id", "is", null)
+          .is("stripe_transfer_id", null)
           .eq("refunded_amount", 0)
           .is("stripe_refund_id", null)
           .is("refunded_at", null)
@@ -1010,6 +1075,7 @@ export async function GET(
           ? await query.limit(pageSize)
           : await query.range(offset, offset + pageSize - 1);
         if (error || !data) throw new Error("No se pudieron consultar los cambios pendientes.");
+        for (const row of data) changes.add(row.request_id + ":" + row.provider_id);
         pendingChangeOrders += data.length;
         scanChanges = data.length === pageSize;
         for (const row of data) candidates.add(row.request_id);
@@ -1025,8 +1091,40 @@ export async function GET(
         .in("status", ["open", "reviewing", "in_review"]);
       if (error || !claims) throw new Error("No se pudieron verificar las retenciones.");
       const held = new Set(claims.map(claim => claim.request_id));
+      const jobsResult = await supabaseAdmin.from("service_requests")
+        .select("id, preferred_provider_id").in("id", ids).eq("status", "completed");
+      if (jobsResult.error || !jobsResult.data) throw new Error("No se pudieron validar los trabajos.");
+      const jobs = new Map(jobsResult.data.map(row => [row.id, row]));
+      const bases = await supabaseAdmin.from("payments")
+        .select("id, request_id, provider_id, payment_provider, provider_payment_id, currency, status, paid_at, refunded_at, refunded_amount, cancellation_processed_at, released_at, stripe_transfer_id, provider_net_amount, release_due_at, referral_credit_reservation_id, customer_charge_amount")
+        .in("request_id", ids).order("updated_at", { ascending: false }).order("id", { ascending: false });
+      if (bases.error || !bases.data) throw new Error("No se pudieron validar los pagos.");
+      const latest = new Map<string, (typeof bases.data)[number]>();
+      for (const row of bases.data) {
+        if (jobs.get(row.request_id)?.preferred_provider_id === row.provider_id && !latest.has(row.request_id)) {
+          latest.set(row.request_id, row);
+        }
+      }
+      const missing = [...latest.values()].filter(p => !p.provider_payment_id).map(p => p.id);
+      const reassigned = new Set<string>();
+      if (missing.length) {
+        const links = await supabaseAdmin.from("payment_reassignments")
+          .select("replacement_payment_id").in("replacement_payment_id", missing).eq("status", "applied");
+        if (links.error || !links.data) throw new Error("No se pudieron validar las reasignaciones.");
+        for (const link of links.data) reassigned.add(link.replacement_payment_id);
+      }
       for (const id of ids) {
-        if (!held.has(id)) selected.add(id);
+        if (held.has(id)) continue;
+        const job = jobs.get(id);
+        if (!job?.preferred_provider_id) continue;
+        const payment = latest.get(id);
+        if (!payment || !consistentBase(payment) || !payment.release_due_at ||
+            !(Date.parse(payment.release_due_at) <= Date.parse(ahora)) ||
+            (payment.status === "paid_out" && !changes.has(id + ":" + job.preferred_provider_id))) continue;
+        if (!payment.provider_payment_id && !reassigned.has(payment.id) &&
+            !(payment.referral_credit_reservation_id && payment.customer_charge_amount === 0 &&
+              payment.provider_net_amount === 0)) continue;
+        selected.add(id);
         if (selected.size === batchSize) break;
       }
     }
@@ -1074,14 +1172,17 @@ export async function GET(
       }
     }
 
+    const failed = resultados.filter(result => !result.success).length;
     return NextResponse.json({
-      success: true,
+      success: failed === 0,
+      failed,
+      succeeded: resultados.length - failed,
       checked:
         requestIds.length,
       pendingOriginalPayments,
       pendingChangeOrders,
       results: resultados,
-    });
+    }, { status: failed ? 500 : 200 });
   } catch (error) {
     console.error(
       "Error en liberación automática:",

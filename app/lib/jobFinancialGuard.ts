@@ -11,7 +11,7 @@ export async function assertChangeOrderChargeReleasable(stripe: Stripe, chargeId
   const refunds = await stripe.refunds.list({ charge: chargeId, limit: 100 });
   if (charge.id !== chargeId || charge.refunded !== false ||
       charge.amount_refunded !== 0 || refunds.has_more || refunds.data.length > 0) {
-    throw new FinancialGuardError("El Change Order tiene un reembolso o evidencia incompleta; requiere conciliación antes de liberar fondos.");
+    throw new FinancialGuardError("El cargo tiene un reembolso o evidencia incompleta; requiere conciliación antes de liberar fondos.");
   }
 }
 

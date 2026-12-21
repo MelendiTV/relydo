@@ -27,7 +27,7 @@ function fixture(balance=1500) {
   if(name.endsWith('referralCheckout'))return load('app/lib/referralCheckout.ts');
   throw Error(name);
  }});cache.set(file,exports);return exports;}
- return {state,run:body=>load('app/api/checkout/route.ts').POST({json:async()=>({requestId:'job1',offerId:'offer1',...body}),nextUrl:{origin:'https://www.relydo.co'}})};
+ return {state,settings,run:body=>load('app/api/checkout/route.ts').POST({json:async()=>({requestId:'job1',offerId:'offer1',...body}),nextUrl:{origin:'https://www.relydo.co'}})};
 }
 for(const use of [true,false]) test(`real checkout ${use?'opt in':'opt out'} ignores frontend amounts and freezes server prices`,async()=>{
  const f=fixture();const response=await f.run({useReferralCredit:use,referralCreditApplied:99999,referral_credit_applied:99999,professionalPrice:1,total:0,serviceFee:0});assert.equal(response.status,200);
@@ -41,4 +41,13 @@ test('real checkout missing opt-in and no balance preserve normal charge',async(
 });
 test('real checkout double submit retrieves original Session rather than making another charge',async()=>{
  const f=fixture();assert.equal((await f.run({useReferralCredit:true})).status,200);assert.equal((await f.run({useReferralCredit:true})).status,200);assert.equal(f.state.created.length,1);
+});
+
+test('P06 base checkout refuses absent or invalid rates before session creation',async()=>{
+ for(const field of ['provider_commission_percent','customer_service_fee_percent']){
+  for(const rate of [null,'','   ',false,101,-1]){
+   const f=fixture();f.settings[field]=rate;
+   assert.equal((await f.run({})).status,500);assert.equal(f.state.created.length,0);
+  }
+ }
 });

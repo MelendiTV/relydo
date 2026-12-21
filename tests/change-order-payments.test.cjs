@@ -83,7 +83,7 @@ function fixture({ env = {}, fetch: fetchMock = () => { throw Error('Network for
         async maybeSingle() {
           if (state.readError && !values) return { data: null, error: { message: 'read failed' } };
           const row = table === 'change_orders' ? state.order : table === 'service_requests' ? state.job :
-            table === 'profiles' ? {id:'customer1',stripe_customer_id:'cus1'} : {active:true,customer_service_fee_percent:10,provider_commission_percent:20,currency:'usd'};
+            table === 'profiles' ? {id:'customer1',stripe_customer_id:'cus1'} : {active:true,customer_service_fee_percent:10,provider_commission_percent:20,...state.rates,currency:'usd'};
           if (values && state.saveError) return { data: null, error: { message: 'save failed' } };
           if (values && state.beforeUpdate) { const fn=state.beforeUpdate; state.beforeUpdate=null; fn(); }
           if (!row || !filters.every(([k,v]) => row[k] === v) || !exclusions.every(([k,v])=>row[k]!==v)) return { data: null, error: null };
@@ -353,4 +353,13 @@ test('retries use frozen reservation even if profile/settings reads are unavaila
   // Any additional settings/profile query now fails the fixture table allowlist.
   f.state.allowCreation=false;assert.equal((await f.prepare()).status,200);assert.equal(f.state.creates,1);
   f.state.allowCreation=true;
+});
+
+test('P06 additional checkout refuses blank fees before Stripe',async()=>{
+ for(const field of ['provider_commission_percent','customer_service_fee_percent']){
+  const f=fixture();f.state.allowCreation=true;f.state.order.stripe_checkout_session_id=null;f.state.job.job_stage='working';
+  f.state.rates={[field]:' '};
+  const response=await f.load('app/api/change-orders/checkout/route.ts').POST(f.request({changeOrderId:'co1',paymentFlow:'checkout'}));
+  assert.equal(response.status,503);assert.equal(f.state.creates,0);
+ }
 });

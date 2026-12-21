@@ -364,20 +364,14 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const customerFeePercent = Number(
-      paymentSettings.customer_service_fee_percent || 0
-    );
+    const validRate = (v: unknown) =>
+      (typeof v === "number" || (typeof v === "string" && /^\d+(?:\.\d+)?$/.test(v.trim()))) &&
+      Number.isFinite(Number(v)) && Number(v) >= 0 && Number(v) <= 100;
+    const customerFeePercent = Number(paymentSettings.customer_service_fee_percent);
+    const providerCommissionPercent = Number(paymentSettings.provider_commission_percent);
 
-    const providerCommissionPercent = Number(
-      paymentSettings.provider_commission_percent || 0
-    );
-
-    if (
-      !Number.isFinite(customerFeePercent) ||
-      customerFeePercent < 0 ||
-      !Number.isFinite(providerCommissionPercent) ||
-      providerCommissionPercent < 0
-    ) {
+    if (!validRate(paymentSettings.customer_service_fee_percent) ||
+        !validRate(paymentSettings.provider_commission_percent)) {
       return NextResponse.json(
         {
           error:

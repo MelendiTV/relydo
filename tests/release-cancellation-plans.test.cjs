@@ -69,15 +69,15 @@ async function setupJob(status='completed',stage=null) {
  await pg.exec('delete from public.change_orders');
  await pg.query('update public.service_requests set status=$1,job_stage=$2 where id=$3',[status,stage,job]);
 }
-function endpoint(kind='release') {
+function endpoint(kind='release', automatic='enabled') {
  const state={transfers:[],refunds:[],calls:[],writes:[],intentReads:[],failReceipt:false,failCancel:false,failPaymentSave:false,failLedger:false,
   rows:{payments:[{id:paymentId,request_id:job,customer_id:customer,provider_id:provider,provider_net_amount:90,
-   job_amount:100,customer_total_amount:110,customer_fee_amount:10,refunded_amount:0,currency:'usd',status:'paid',
+   paid_at:'2019-12-31T00:00:00Z',job_amount:100,customer_total_amount:110,customer_fee_amount:10,refunded_amount:0,currency:'usd',status:'paid',
    payment_provider:'stripe',provider_payment_id:'pi_base',release_due_at:'2020-01-01T00:00:00Z',created_at:'2020-01-01',updated_at:'2020-01-01'}],
    provider_profiles:[{user_id:provider,stripe_account_id:'acct_fake'}],provider_active_sessions:[{user_id:provider,session_id:'session'}],
    payment_settings:[{id:'settings',active:true,currency:'usd'}],payment_reassignment_funding_sources:[],payment_reassignment_source_refunds:[]}};
  const stripe={charges:{retrieve:async id=>{if(state.failChargeRead)throw Error('charge unavailable');return {id,refunded:!!state.refundedCharges?.[id],amount_refunded:state.refundedCharges?.[id]||0,transfer_group:state.noChargeGroup?null:state.transfers.find(t=>t.source_transaction===id)?.transfer_group||'inherited_'+id};}},accounts:{retrieve:async()=>({capabilities:{transfers:'active'}})},
-  paymentIntents:{retrieve:async id=>{state.intentReads.push(id);assert.ok(id);return {id,status:state.invalidIntent===id?'processing':'succeeded',currency:'usd',latest_charge:id.replace('pi_','ch_')};}},
+  paymentIntents:{retrieve:async id=>{state.intentReads.push(id);assert.ok(id);return {id,livemode:false,amount_received:state.received??11000,status:state.invalidIntent===id?'processing':'succeeded',currency:'usd',latest_charge:id.replace('pi_','ch_')};}},
   transfers:{list:async({transfer_group})=>({data:state.transfers.filter(t=>!transfer_group||t.transfer_group===transfer_group),has_more:!!state.moreTransfers}),create:async params=>{
    if(kind==='release'&&params.transfer_group)throw Error('You cannot use transfer_group if the source_transaction already has one set.');
    if(state.failTransferCharge===params.source_transaction)throw Error('simulated transfer failure');
@@ -92,18 +92,18 @@ function endpoint(kind='release') {
    finally{await pg.exec('reset role');}
   },
   from(table){
-   const predicates=[];let single=false,limit=Infinity,order=null,mutation=null;
+   const predicates=[];let offset=0,single=false,limit=Infinity,order=null,mutation=null;
    const q={select(){return q;},eq(k,v){predicates.push(r=>k==='refunded_amount'?Number(r[k])===v:r[k]===v);return q;},in(k,v){predicates.push(r=>v.includes(r[k]));return q;},
     not(k,op,v){assert.equal(op,'is');predicates.push(r=>(r[k]??null)!==v);return q;},
     lte(k,v){predicates.push(r=>r[k]<=v);return q;},
-    is(k,v){predicates.push(r=>(r[k]??null)===v);return q;},order(k,{ascending}){order=[k,ascending];return q;},limit(n){limit=n;return q;},
+    is(k,v){predicates.push(r=>(r[k]??null)===v);return q;},order(k,{ascending}){order=[k,ascending];return q;},range(a,b){offset=a;limit=b+1;return q;},limit(n){limit=n;return q;},
     maybeSingle(){single=true;return q;},update(p){mutation=['update',p];return q;},upsert(p){mutation=['upsert',p];return q;},
     async then(resolve,reject){try{
      let rows=sqlTables.has(table)?(await pg.query('select * from public.'+table)).rows:state.rows[table];
      assert.ok(rows,'unexpected table '+table);
      rows=rows.filter(r=>predicates.every(p=>p(r)));
      if(order)rows.sort((a,b)=>String(a[order[0]]).localeCompare(String(b[order[0]]))*(order[1]?1:-1));
-     rows=rows.slice(0,limit);
+     rows=rows.slice(offset,limit);
      if(mutation){
       state.writes.push([table,structuredClone(mutation[1])]);
       if((table==='payments'&&state.failPaymentSave&&mutation[1].released_at)||(table==='payment_reassignment_source_refunds'&&state.failLedger))return resolve({data:null,error:{message:'save failure'}});
@@ -124,7 +124,7 @@ function endpoint(kind='release') {
  const code=ts.transpileModule(fs.readFileSync(path.join(__dirname,'../app/api',file,'route.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText;
  const routeModule={exports:{}};
  vm.runInNewContext(code,{module:routeModule,exports:routeModule.exports,Buffer,Date,Number,Error,console:{log(){},warn(){},error(){}},
-  process:{env:{RELYDO_CRON_SECRET:'fake-cron',STRIPE_SECRET_KEY:'fake',NEXT_PUBLIC_SUPABASE_URL:'https://invalid.example',SUPABASE_SECRET_KEY:'fake',NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY:'fake'}},
+  process:{env:{RELYDO_AUTOMATIC_RELEASE:automatic,RELYDO_CRON_SECRET:'fake-cron',STRIPE_SECRET_KEY:'fake',NEXT_PUBLIC_SUPABASE_URL:'https://invalid.example',SUPABASE_SECRET_KEY:'fake',NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY:'fake'}},
   require(name){
    if(name==='stripe')return function(){return stripe;};
    if(name==='@supabase/supabase-js')return {createClient:()=>db};
@@ -405,4 +405,40 @@ test('persisted CO refund is excluded from cron and manual release cannot transf
   currency:e.currency,kind:e.kind,charge_id:e.chargeId,direction:e.direction,origin:e.origin,destination:e.destination,source:e.source})]);
  assert.equal((await f.cron()).body.checked,0);assert.equal((await f.run()).status,409);
  assert.equal(f.state.transfers.length,0);assert.equal((await resolution()).owner,owner);
+});
+
+test('P06 disabled scheduler performs no writes',async()=>{
+ const f=endpoint('release','');assert.equal((await f.cron()).status,503);
+ assert.equal(f.state.writes.length+f.state.intentReads.length,0);
+});
+test('P06 inconsistent base never transfers or reports success',async()=>{
+ await paid();
+ for(const patch of [{paid_at:null},{refunded_amount:1},{refunded_amount:null},{status:'cancelled'},
+   {refunded_at:'2025-01-01'},{cancellation_processed_at:'2025-01-01'},{stripe_transfer_id:'tr_partial'}]){
+   const f=endpoint();Object.assign(f.state.rows.payments[0],patch);
+   assert.equal((await f.run()).status,409);assert.equal((await f.cron()).body.checked,0);
+   assert.equal(f.state.transfers.length,0);
+ }
+});
+test('P06 cron reports failure on Stripe evidence mismatch',async()=>{
+ await paid();
+ for(const patch of [{received:10999},{refundedCharges:{ch_base:1}}]){
+   const f=endpoint();Object.assign(f.state,patch);
+   const res=await f.cron();assert.equal(res.status,500);assert.equal(res.body.success,false);
+   assert.equal(res.body.failed,1);assert.equal(f.state.transfers.length,0);
+ }
+});
+test('P06 ineligible jobs cannot starve a later payment across pages',async()=>{
+ await setupJob();const f=endpoint(),p=f.state.rows.payments[0];
+ for(let i=0;i<55;i++)f.state.rows.payments.push({...p,id:'!'+i,request_id:'other-'+i});
+ const res=await f.cron();assert.equal(res.body.pendingOriginalPayments,56);
+ assert.equal(res.body.succeeded,1);assert.equal(f.state.transfers.length,1);
+});
+
+test('P06 reassigned source with insufficient cash cannot fund a release',async()=>{
+ await setupJob();
+ await pg.query("insert into public.payment_reassignments(id,request_id,status,replacement_payment_id) values($1,$2,'applied',$3)",[reassignmentId,job,paymentId]);
+ const f=endpoint();f.state.received=8999;
+ f.state.rows.payment_reassignment_funding_sources.push({id:fundingId,reassignment_id:reassignmentId,source_type:'base',stripe_payment_intent_id:'pi_funding',allocated_customer_amount:110,allocated_provider_amount:90});
+ assert.equal((await f.run()).status,409);assert.equal(f.state.transfers.length,0);
 });

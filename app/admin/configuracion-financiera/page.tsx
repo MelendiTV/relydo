@@ -217,6 +217,12 @@ export default function ConfiguracionFinancieraPage() {
       return;
     }
 
+    if ([providerCommissionInput, customerFeeInput, cancelOnTheWayInput,
+      cancelArrivedInput, cancellationProviderInput].some(value => !value.trim())) {
+      setError("Completa todas las tarifas. Para una tarifa cero escribe 0.");
+      return;
+    }
+
     const providerPercent =
       Number(providerCommissionInput);
 
@@ -349,10 +355,10 @@ export default function ConfiguracionFinancieraPage() {
   }
 
   const providerPercent =
-    Number(providerCommissionInput) || 0;
+    providerCommissionInput.trim() ? Number(providerCommissionInput) : NaN;
 
   const customerPercent =
-    Number(customerFeeInput) || 0;
+    customerFeeInput.trim() ? Number(customerFeeInput) : NaN;
 
   const ejemploServicio = 300;
 
@@ -517,12 +523,12 @@ export default function ConfiguracionFinancieraPage() {
 
                     <p className="mt-1 text-sm font-extrabold text-blue-900">
                       Cliente: $
-                      {ejemploCliente.toFixed(2)}
+                      {Number.isFinite(ejemploCliente) ? ejemploCliente.toFixed(2) : "—"}
                     </p>
 
                     <p className="mt-1 text-sm font-extrabold text-blue-900">
                       Profesional: $
-                      {ejemploProfesional.toFixed(2)}
+                      {Number.isFinite(ejemploProfesional) ? ejemploProfesional.toFixed(2) : "—"}
                     </p>
                   </div>
                 </div>
@@ -533,7 +539,7 @@ export default function ConfiguracionFinancieraPage() {
                   </p>
 
                   <p className="mt-2 text-3xl font-black text-emerald-800">
-                    ${ejemploFixFlow.toFixed(2)}
+                    ${Number.isFinite(ejemploFixFlow) ? ejemploFixFlow.toFixed(2) : "—"}
                   </p>
                 </div>
 

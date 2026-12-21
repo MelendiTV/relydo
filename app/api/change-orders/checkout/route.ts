@@ -23,6 +23,12 @@ async function buildPayload(order: Order, flow: PaymentFlow, request: NextReques
     .select("customer_service_fee_percent,provider_commission_percent,currency")
     .eq("active", true).order("created_at", { ascending: false }).limit(1).maybeSingle();
   if (error || !settings) throw new ChangeOrderPaymentError("No pudimos cargar las tarifas del pago.", 503);
+  const validRate = (v: unknown) =>
+    (typeof v === "number" || (typeof v === "string" && /^\d+(?:\.\d+)?$/.test(v.trim()))) &&
+    Number.isFinite(Number(v)) && Number(v) >= 0 && Number(v) <= 100;
+  if (!validRate(settings.customer_service_fee_percent) || !validRate(settings.provider_commission_percent)) {
+    throw new ChangeOrderPaymentError("Las tarifas no son válidas.", 503);
+  }
   const additionalAmount = money(Number(order.additional_amount));
   const customerFeePercent = money(Number(settings.customer_service_fee_percent));
   const providerCommissionPercent = money(Number(settings.provider_commission_percent));
