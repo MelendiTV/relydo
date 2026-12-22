@@ -24,6 +24,33 @@ type PaymentSettings = {
 
 export default function ConfiguracionFinancieraPage() {
   const router = useRouter();
+  const [superAdmin, setSuperAdmin] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [identity, setIdentity] = useState("");
+  async function checkIdentity() {
+    setChecking(true);
+    setIdentity("");
+    try {
+      const { data, error } = await supabase.auth.getSession();
+      if (error || !data.session) throw new Error();
+      const response = await fetch("/api/checkout", {
+        cache: "no-store", headers: { Authorization: "Bearer " + data.session.access_token },
+      });
+      const result = await response.json();
+      if (response.ok && result.approved === true && result.mode === "sandbox" &&
+          result.platform === true && result.verified === 2) {
+        setIdentity("Sandbox confirmado · Cuenta correcta · Connect 2/2 · " + new Date().toLocaleString());
+      } else {
+        setIdentity(result.mode === "live" ? "Stripe Live detectado. P07 bloqueada." :
+          "Identidad o participantes sin acreditar. P07 bloqueada.");
+      }
+    } catch {
+      setIdentity("No se pudo verificar Stripe. P07 bloqueada.");
+    } finally {
+      setChecking(false);
+    }
+  }
+
 
   const [
     paymentSettings,
@@ -191,6 +218,7 @@ export default function ConfiguracionFinancieraPage() {
           return;
         }
 
+        setSuperAdmin(adminProfile.admin_role === "super_admin");
         await cargarConfiguracion();
       } catch (err) {
         setError(
@@ -415,6 +443,17 @@ export default function ConfiguracionFinancieraPage() {
           </div>
 
           <div className="p-7">
+            {superAdmin && (
+              <section className="mb-5 rounded-2xl border border-slate-200 bg-white p-5">
+                <h2 className="text-lg font-black text-slate-950">Identidad de Stripe</h2>
+                <p className="mt-1 text-sm text-slate-600">Comprueba la cuenta del checkout y los dos profesionales de P07 sin generar pagos.</p>
+                <button type="button" disabled={checking} onClick={checkIdentity}
+                  className="mt-3 rounded-xl bg-slate-900 px-4 py-3 font-bold text-white disabled:opacity-50">
+                  {checking ? "Comprobando…" : "Verificar Stripe"}
+                </button>
+                <p role="status" className="mt-2 text-sm font-semibold text-slate-800">{identity}</p>
+              </section>
+            )}
             {error && (
               <div className="mb-5 rounded-2xl border border-red-300 bg-red-50 p-5 font-bold text-red-700">
                 {error}

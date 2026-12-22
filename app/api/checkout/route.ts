@@ -1863,3 +1863,63 @@ export async function POST(request: NextRequest) {
     );
   }
 }
+
+// Public account identifiers are pinned as digests. No client-selected accounts.
+const sandboxPin = "8ca872b97f76137615c7bbcacec30c4ff8353f4ec86402bfaa6d3da7223d1624";
+const participantPins = [
+  "487318f37f554b843bc3733f093ad7c41933652eb259b524afc174b3eabc62ff",
+  "b263c4279600e28c096e752a302d86941f5e01ebcd977028bd9a0010ca806d1f",
+];
+
+export async function GET(request: NextRequest) {
+  const reply = (status: number, mode = "unknown", platform = false, verified = 0) =>
+    NextResponse.json({ mode, platform, verified, approved: status === 200 && mode === "sandbox" && platform && verified === 2 },
+      { status, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" } });
+  try {
+    const { user, error } = await getAuthenticatedUser(request);
+    if (error || !user) return reply(401);
+    const profile = await supabaseAdmin.from("profiles").select("role,admin_role").eq("id", user.id).maybeSingle();
+    if (profile.error || profile.data?.role !== "admin" || profile.data.admin_role !== "super_admin") return reply(403);
+
+    const { createHash } = await import("node:crypto");
+    const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+    const balance = await stripe.balance.retrieve();
+    if (balance.livemode === true) return reply(409, "live");
+    if (balance.livemode !== false) return reply(409);
+    const account = await stripe.accounts.retrieve(null);
+    if (digest(account.id) !== sandboxPin) return reply(409, "sandbox");
+
+    const ids = new Set<string>();
+    const matched = new Set<string>();
+    let cursor = "";
+    while (matched.size < participantPins.length) {
+      let query = supabaseAdmin.from("provider_profiles").select("user_id,stripe_account_id")
+        .eq("verified",true).eq("stripe_onboarding_complete",true)
+        .eq("stripe_charges_enabled",true).eq("stripe_payouts_enabled",true)
+        .order("user_id").limit(100);
+      if (cursor) query = query.gt("user_id",cursor);
+      const {data,error} = await query;
+      if (error || !data?.length) return reply(409,"sandbox",true);
+      for (const row of data) {
+        if (!row.user_id || row.user_id <= cursor) return reply(409,"sandbox",true);
+        cursor = row.user_id;
+        const pin = digest(row.user_id+":"+row.stripe_account_id);
+        if (participantPins.includes(pin)) {
+          matched.add(pin);
+          ids.add(row.stripe_account_id);
+        }
+      }
+    }
+    if (ids.size !== 2 || ids.has(account.id)) return reply(409,"sandbox",true);
+    let verified = 0;
+    for (const id of ids) {
+      const pro = await stripe.accounts.retrieve(id);
+      if (pro.id !== id || !pro.charges_enabled || !pro.payouts_enabled || pro.capabilities?.transfers !== "active")
+        return reply(409,"sandbox",true,verified);
+      verified++;
+    }
+    return reply(200,"sandbox",true,verified);
+  } catch {
+    return reply(503);
+  }
+}
