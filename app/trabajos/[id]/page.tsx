@@ -6501,7 +6501,7 @@ export default function TrabajoDetallePage() {
                         {pago
                           ? cancelado
                             ? `$${compensacionMostrada.toFixed(2)} ${T("compensación final", "final compensation")} · ${T("Resolución procesada", "Resolution processed")}`
-                            : `$${Number(pago.provider_net_amount).toFixed(2)} ${T("neto a recibir", "net to receive")} · ${T("Pago registrado", "Payment recorded")}`
+                            : `$${netoTotalProfesional.toFixed(2)} ${T("neto a recibir", "net to receive")} · ${T("Pago registrado", "Payment recorded")}`
                           : `$${Number(oferta.price).toFixed(2)}`}
                       </p>
                     </div>
