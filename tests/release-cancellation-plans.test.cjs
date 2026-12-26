@@ -61,6 +61,8 @@ before(async()=>{
   create table payment_reassignment_funding_sources(id uuid,payment_id uuid,stripe_payment_intent_id text,allocated_customer_amount numeric,transferred_at timestamptz,stripe_transfer_id text);
   create table payment_reassignment_source_refunds(funding_source_id uuid,stripe_payment_intent_id text,refunded_amount numeric,stripe_refund_id text);
  `);
+ await pg.exec("alter table payment_reassignments add column if not exists updated_at timestamptz; create table provider_profiles(user_id uuid,stripe_account_id text); insert into provider_profiles values('"+provider+"','acct_fake')");
+ await pg.exec(fs.readFileSync('supabase/migrations/202612260001_cancellation_settlement.sql','utf8'));
  await pg.exec(fs.readFileSync('supabase/migrations/202612220001_restore_cancelled_referral_credit.sql','utf8'));
 });
 beforeEach(async()=>{
@@ -80,7 +82,8 @@ const sqlTables=new Set(['service_requests','change_orders','job_claims','paymen
 const resolution=async()=>(await pg.query('select * from public.job_financial_resolutions where request_id=$1',[job])).rows[0];
 const steps=async()=>(await pg.query('select * from public.job_financial_steps where request_id=$1 order by kind,charge_id',[job])).rows;
 async function setupJob(status='completed',stage=null) {
- await pg.exec('delete from public.change_orders');
+ await pg.exec('delete from public.change_orders; truncate payments');
+ await pg.query("insert into payments(id,request_id,provider_id,status) values($1,$2,$3,'paid')",[paymentId,job,provider]);
  await pg.query('update public.service_requests set status=$1,job_stage=$2 where id=$3',[status,stage,job]);
 }
 function endpoint(kind='release', automatic='enabled') {
@@ -90,10 +93,10 @@ function endpoint(kind='release', automatic='enabled') {
    payment_provider:'stripe',provider_payment_id:'pi_base',release_due_at:'2020-01-01T00:00:00Z',created_at:'2020-01-01',updated_at:'2020-01-01'}],
    provider_profiles:[{user_id:provider,stripe_account_id:'acct_fake'}],provider_active_sessions:[{user_id:provider,session_id:'session'}],
    payment_settings:[{id:'settings',active:true,currency:'usd'}],payment_reassignment_funding_sources:[],payment_reassignment_source_refunds:[]}};
- const stripe={charges:{retrieve:async id=>{if(state.failChargeRead)throw Error('charge unavailable');return {id,refunded:!!state.refundedCharges?.[id],amount_refunded:state.refundedCharges?.[id]||0,transfer_group:state.noChargeGroup?null:state.transfers.find(t=>t.source_transaction===id)?.transfer_group||'inherited_'+id};}},accounts:{retrieve:async()=>({capabilities:{transfers:'active'}})},
+ const stripe={charges:{retrieve:async id=>{if(state.failChargeRead)throw Error('charge unavailable');return {id,...state.charge,refunded:!!state.refundedCharges?.[id],amount_refunded:state.refundedCharges?.[id]||0,transfer_group:state.noChargeGroup?null:state.transfers.find(t=>t.source_transaction===id)?.transfer_group||'inherited_'+id};}},accounts:{retrieve:async()=>({capabilities:{transfers:'active'}})},
   paymentIntents:{retrieve:async id=>{state.intentReads.push(id);assert.ok(id);return {id,livemode:false,amount_received:state.received??11000,status:state.invalidIntent===id?'processing':'succeeded',currency:'usd',latest_charge:id.replace('pi_','ch_')};}},
   transfers:{list:async({transfer_group})=>({data:state.transfers.filter(t=>!transfer_group||t.transfer_group===transfer_group),has_more:!!state.moreTransfers}),create:async params=>{
-   if(kind==='release'&&params.transfer_group)throw Error('You cannot use transfer_group if the source_transaction already has one set.');
+   if(kind==='release'&&params.transfer_group&&!params.metadata.payment_type?.startsWith('customer_cancellation'))throw Error('You cannot use transfer_group if the source_transaction already has one set.');
    if(state.failTransferCharge===params.source_transaction)throw Error('simulated transfer failure');
    const item={...structuredClone(params),transfer_group:params.transfer_group||'inherited_'+params.source_transaction,id:'tr_'+(state.transfers.length+1),amount_reversed:0};state.transfers.push(item);return item;}},
   refunds:{list:async({charge})=>({data:state.refunds.filter(r=>r.charge===charge),has_more:!!state.moreRefunds}),create:async params=>{const item={...structuredClone(params),id:'re_'+(state.refunds.length+1),charge:params.payment_intent.replace('pi_','ch_'),currency:'usd',status:'succeeded'};state.refunds.push(item);return item;}}};
@@ -181,8 +184,9 @@ for(const [stage,refund,pro,platform] of [[null,100,0,5],['on_the_way',90,8,7],[
   assert.equal((await f.run({summary:{...summary,refund:999}})).status,409);
   assert.equal(f.state.writes.length+f.state.transfers.length+f.state.refunds.length,0);
   const result=await f.run({summary});assert.equal(result.status,200,JSON.stringify(result));
-  await f.run({summary});
-  assert.equal(f.state.refunds.length,1);assert.equal(f.state.transfers.length,pro?1:0);
+  assert.equal((await f.run({summary})).status,200);
+  assert.equal(f.state.refunds.length,1);assert.equal(f.state.transfers.length,0);
+  assert.equal((await resolution()).state,pro?'executing':'settled');
  });
 }
 test('P07 round penalty once, allocate residual cent and never refund promotional credit as cash',async()=>{
@@ -328,7 +332,7 @@ test('caller customer_cancel arrived declares both compensation and refund befor
  await setupJob('in_progress','arrived');const f=endpoint('cancel');assert.equal((await f.run()).status,200);
  const p=(await resolution()).plan;assert.equal(p.length,2);assert.equal(p.find(e=>e.kind==='transfer').params.amount,1200);assert.equal(p.find(e=>e.kind==='refund').params.amount,7650);
  const reservation=f.state.calls.find(([n])=>n==='reserve_job_financial_resolution');assert.equal(reservation[1].p_decision.plan.length,2);
- assert.equal(f.state.transfers.length,1);assert.equal(f.state.refunds.length,1);
+ assert.equal(f.state.transfers.length,0);assert.equal(f.state.refunds.length,1);
 });
 test('caller customer_cancel working remains rejected by H1 without reserving',async()=>{
  await setupJob('in_progress','working');const f=endpoint('cancel');assert.equal((await f.run()).status,409);
@@ -355,8 +359,8 @@ test('caller open credit retry after payment projection and failed lifecycle ret
 test('caller reassigned cancellation retry excludes only its own confirmed refund ledger projections',async()=>{
  await setupJob('in_progress','arrived');await pg.query("insert into public.payment_reassignments(id,request_id,status,replacement_payment_id) values($1,$2,'applied',$3)",[reassignmentId,job,paymentId]);
  const f=endpoint('cancel');f.state.rows.payment_reassignment_funding_sources.push({id:fundingId,payment_id:paymentId,source_type:'base',stripe_payment_intent_id:'pi_funding',allocated_customer_amount:110,allocated_provider_amount:90,transferred_at:null});
- f.state.failCancel=true;assert.equal((await f.run()).status,500);assert.equal(f.state.refunds.length,1);assert.equal(f.state.transfers.length,1);assert.equal(f.state.rows.payment_reassignment_source_refunds.length,1);
- const decision=(await resolution()).decision;f.state.failCancel=false;assert.equal((await f.run()).status,200);assert.deepEqual((await resolution()).decision,decision);assert.equal(f.state.refunds.length,1);assert.equal(f.state.transfers.length,1);
+ f.state.failCancel=true;assert.equal((await f.run()).status,500);assert.equal(f.state.refunds.length,1);assert.equal(f.state.transfers.length,0);assert.equal(f.state.rows.payment_reassignment_source_refunds.length,1);
+ const decision=(await resolution()).decision;f.state.failCancel=false;assert.equal((await f.run()).status,200);assert.deepEqual((await resolution()).decision,decision);assert.equal(f.state.refunds.length,1);assert.equal(f.state.transfers.length,0);
 });
 
 test('caller release validates the entire CO plan before moving even the base payment',async()=>{
@@ -378,7 +382,7 @@ test('caller cancellation allocates refunds newest first and awards only from re
  assert.equal(p.find(e=>e.kind==='transfer').source.paymentIntentId,'pi_old');assert.equal(p.find(e=>e.kind==='transfer').params.amount,1200);
  assert.equal(p.find(e=>e.kind==='refund'&&e.source.paymentIntentId==='pi_new').params.amount,5000);
  assert.equal(p.find(e=>e.kind==='refund'&&e.source.paymentIntentId==='pi_old').params.amount,2650);
- f.state.failCancel=false;assert.equal((await f.run()).status,200);assert.equal(f.state.transfers.length,1);assert.equal(f.state.refunds.length,2);
+ f.state.failCancel=false;assert.equal((await f.run()).status,200);assert.equal(f.state.transfers.length,0);assert.equal(f.state.refunds.length,2);
 });
 test('caller open job with unexplained payment refuses an empty financial plan',async()=>{
  await setupJob('open');const f=endpoint('cancel');assert.equal((await f.run()).status,409);
@@ -577,4 +581,156 @@ test('P06 reassigned source with insufficient cash cannot fund a release',async(
  const f=endpoint();f.state.received=8999;
  f.state.rows.payment_reassignment_funding_sources.push({id:fundingId,reassignment_id:reassignmentId,source_type:'base',stripe_payment_intent_id:'pi_funding',allocated_customer_amount:110,allocated_provider_amount:90});
  assert.equal((await f.run()).status,409);assert.equal(f.state.transfers.length,0);
+});
+
+async function heldCase(stage='arrived') {
+ await setupJob('in_progress',stage);
+ const f=versionedCancellation();
+ const summary=(await f.run({preview:true})).body.summary;
+ assert.equal((await f.run({summary})).status,200);
+ const worker=endpoint('release');
+ worker.state.rows.payments=[];
+ worker.state.refunds=f.state.refunds;
+ worker.state.charge={paid:true,captured:true,disputed:false,currency:'usd',payment_intent:'pi_base',amount_captured:10500};
+ const amount=f.state.refunds[0].amount;
+ const original=worker.stripe.charges.retrieve;
+ worker.stripe.charges.retrieve=async id=>({...await original(id),amount_refunded:amount});
+ return worker;
+}
+// Advance only the in-memory fixture, keeping the 36-hour interval intact.
+async function mature() {
+ await pg.exec("update payments set cancellation_processed_at=now()-interval '37 hours'; update job_financial_resolutions set compensation_due_at=(select cancellation_processed_at+interval '36 hours' from payments)");
+}
+for(const [stage,amount] of [['on_the_way',800],['arrived',1600]]) {
+ test('P07-02 '+stage+' refund immediately, reserve transfer only after 36h, replay safe',async()=>{
+  const w=await heldCase(stage);
+  assert.equal((await pg.query("select compensation_due_at-cancellation_processed_at=interval '36 hours' ok from payments join job_financial_resolutions using(request_id)")).rows[0].ok,true);
+  assert.equal((await w.cron()).body.checked,0);
+  const entry=(await resolution()).plan.find(e=>e.kind==='transfer');
+  await assert.rejects(call('reserve_job_financial_step',[job,'customer_cancel','transfer',entry.chargeId,JSON.stringify(entry.params)]),/COMPENSATION_NOT_DUE/);
+  assert.equal((await steps()).length,1);
+  await mature();
+  const done=await w.cron();
+  assert.equal(done.body.succeeded,1,JSON.stringify(done));
+  assert.equal(w.state.transfers[0].amount,amount);
+  assert.equal((await resolution()).state,'settled');
+  assert.equal((await w.cron()).body.checked,0);
+  assert.equal(w.state.transfers.length,1);
+  assert.equal(w.state.refunds.length,1);
+ });
+}
+test('P07-02 lost receipt recovered by original step without second transfer',async()=>{
+ const w=await heldCase();await mature();w.state.failReceipt=true;
+ assert.equal((await w.cron()).body.failed,1);
+ assert.equal(w.state.transfers.length,1);
+ w.state.failReceipt=false;
+ assert.equal((await w.cron()).body.succeeded,1);
+ assert.equal(w.state.transfers.length,1);
+ assert.equal((await resolution()).state,'settled');
+});
+test('P07-02 dispute blocks deferred dispatch and first attempt clock',async()=>{
+ const w=await heldCase();await mature();w.state.charge.disputed=true;
+ assert.equal((await w.cron()).body.failed,1);
+ assert.equal((await steps()).length,1);assert.equal(w.state.transfers.length,0);
+});
+
+test('P07-02 uncertain transfer older than 20 hours cannot be sent again',async()=>{
+ const w=await heldCase();await mature();
+ w.state.failTransferCharge='ch_base';
+ assert.equal((await w.cron()).body.failed,1);
+ await pg.exec("update job_financial_steps set created_at=now()-interval '21 hours' where kind='transfer'");
+ w.state.failTransferCharge=null;
+ assert.equal((await w.cron()).body.failed,1);
+ assert.equal(w.state.transfers.length,0);
+ assert.equal((await resolution()).state,'executing');
+});
+test('P07-02 legacy pair reconciles atomically from receipts only, repeat is harmless',async()=>{
+ const sql=fs.readFileSync('supabase/p07_02_reconcile_c10_c11.sql','utf8');
+ const fixtures=[];
+ for(const [stage,target] of [['on_the_way','7b69ce17-7ff3-40a2-8ba6-e1bb02824dc9'],['arrived','5a221ce8-0447-482a-8a5f-bd76db8a6826']]){
+  await pg.exec('truncate job_financial_steps,job_financial_resolutions,service_requests cascade');
+  await pg.query("insert into service_requests(id,customer_id,preferred_provider_id,status) values($1,$2,$3,'open')",[job,customer,provider]);
+  const w=await heldCase(stage);await mature();
+  assert.equal((await w.cron()).body.succeeded,1);
+  await pg.exec("update job_financial_resolutions set state='executing',compensation_due_at=null,decision=decision-'cancellation36'; update payments set currency='usd',provider_payment_id='pi_base',customer_total_amount=105");
+  for(const table of ['service_requests','payments','job_financial_resolutions','job_financial_steps']){
+   const rows=(await pg.query('select to_jsonb(x) row from '+table+' x')).rows;
+   for(const {row} of rows){
+    const suffix=target.slice(0,4);
+    const value=JSON.stringify(row).replaceAll(job,target).replaceAll(paymentId,target).replace(/(pi_base|ch_base|tr_1|re_1)/g,'$1'+suffix);
+    fixtures.push([table,value]);
+   }
+  }
+ }
+ await pg.exec('truncate job_financial_steps,job_financial_resolutions,service_requests,payments cascade');
+ for(const [table,value] of fixtures)await pg.query('insert into '+table+' select * from jsonb_populate_record(null::'+table+',$1)',[value]);
+ await pg.exec("update payments set refunded_amount=91 where cancellation_stage='on_the_way'");
+ await assert.rejects(pg.exec(sql),/UNEXPECTED_CANCELLATION/);
+ await pg.exec('rollback');
+ assert.equal((await pg.query("select count(*)::int n from job_financial_resolutions where state='executing'")).rows[0].n,2);
+ await pg.exec("update payments set refunded_amount=90 where cancellation_stage='on_the_way'");
+ await pg.exec(sql);await pg.exec(sql);
+ assert.equal((await pg.query("select count(*)::int n from job_financial_resolutions where state='settled'")).rows[0].n,2);
+});
+
+test('P07-02 additional refund after cancellation blocks transfer',async()=>{
+ const w=await heldCase();await mature();
+ w.state.refunds.push({...w.state.refunds[0],id:'re_unexpected',amount:1});
+ const original=w.stripe.charges.retrieve;
+ w.stripe.charges.retrieve=async id=>({...await original(id),amount_refunded:8001});
+ assert.equal((await w.cron()).body.failed,1);
+ assert.equal(w.state.transfers.length,0);
+});
+test('P07-02 failed settlement is recovered from the two receipts alone',async()=>{
+ const w=await heldCase();await mature();
+ const original=w.db.rpc;
+ w.db.rpc=async(name,args)=>name==='settle_job_financial_resolution'?{error:{message:'interrupted'}}:original(name,args);
+ assert.equal((await w.cron()).body.failed,1);
+ assert.equal((await resolution()).state,'executing');
+ w.db.rpc=original;
+ assert.equal((await w.cron()).body.succeeded,1);
+ assert.equal(w.state.transfers.length,1);
+ assert.equal((await resolution()).state,'settled');
+});
+
+test('P07-02 manual release cannot bypass hold or mismatched Connect account',async()=>{
+ const w=await heldCase();
+ assert.notEqual((await w.run()).status,200);
+ await mature();
+ await pg.exec("update provider_profiles set stripe_account_id='acct_other'");
+ try {
+  assert.notEqual((await w.run()).status,200);
+  assert.equal(w.state.transfers.length,0);
+ } finally {await pg.exec("update provider_profiles set stripe_account_id='acct_fake'");}
+ assert.equal((await w.run()).status,200);
+ assert.equal(w.state.transfers.length,1);
+ assert.equal((await resolution()).state,'settled');
+});
+test('P07-02 manual and scheduled overlap share one persisted Stripe key',async()=>{
+ const w=await heldCase();await mature();
+ const keys=[],create=w.stripe.transfers.create;
+ let unblock;
+ const barrier=new Promise(resolve=>{unblock=resolve;});
+ let started;
+ const first=new Promise(resolve=>{started=resolve;});
+ w.stripe.transfers.create=async(params,options)=>{
+  keys.push(options.idempotencyKey);
+  if(keys.length===1){started();await barrier;return create(params);}
+  throw Error('idempotency key in use');
+ };
+ const manual=w.run();
+ await Promise.race([first,manual.then(()=>{throw Error('manual failed before transfer');})]);
+ try {assert.equal((await w.cron()).body.failed,1);} finally {unblock();}
+ assert.equal((await manual).status,200);
+ const transfer=(await steps()).find(s=>s.kind==='transfer');
+ assert.deepEqual(keys,Array(2).fill('relydo_financial_step_'+transfer.id));
+ assert.equal(w.state.transfers.length,1);
+ assert.equal((await resolution()).state,'settled');
+});
+test('P07-02 release plan RPC and trigger helpers deny application roles',async()=>{
+ for(const role of ['anon','authenticated']){
+  for(const fn of ['due_cancelled_compensations(uuid)','guard_compensation_step()','cancellation_ready(uuid)','project_cancelled_compensation()']){
+   assert.equal((await pg.query("select has_function_privilege($1,$2,'execute') ok",[role,fn])).rows[0].ok,false);
+  }
+ }
 });

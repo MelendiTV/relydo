@@ -1,5 +1,5 @@
 import { hasAdminPermission, isAdminRole } from "../../../lib/adminPermissions";
-import { financialPlan, financialStripe, reserveJobResolution, readJobResolution, FinancialGuardError } from "../../../lib/jobFinancialGuard";
+import { settleJobResolution, financialPlan, financialStripe, reserveJobResolution, readJobResolution, FinancialGuardError } from "../../../lib/jobFinancialGuard";
 import { NextRequest, NextResponse } from "next/server";
 import Stripe from "stripe";
 import { createClient } from "@supabase/supabase-js";
@@ -236,9 +236,15 @@ async function restoreCredit(requestId: string, decision: Record<string, unknown
     : "Restitución pendiente de conciliación. No repitas el pago.");
 }
 
-async function executeCancellationPlan(requestId: string, sources: PlanSources, baselineRefundedAmount?: number, fullRefund?: FullRefund) {
+async function executeCancellationPlan(requestId: string, sources: PlanSources, baselineRefundedAmount?: number, fullRefund?: FullRefund, cancellation36?: Record<string, unknown>) {
   const plan = await financialPlan(stripe, sources);
   const decision = baselineRefundedAmount === undefined ? { plan } : { plan, baselineRefundedAmount };
+  if (cancellation36) {
+    // Refuse to move funds on a database without the deferred settlement contract.
+    const { data, error } = await supabaseAdmin.rpc("due_cancelled_compensations", { p_id: requestId });
+    if (error || !Array.isArray(data) || data.length) throw new FinancialGuardError("Revisa la reserva de la compensacion.");
+    Object.assign(decision, { cancellation36 });
+  }
   if (fullRefund) {
     Object.assign(decision, { fullRefund });
     await restoreCredit(requestId, decision, true);
@@ -246,8 +252,9 @@ async function executeCancellationPlan(requestId: string, sources: PlanSources, 
   await reserveJobResolution(supabaseAdmin, requestId, "customer_cancel", decision, stripe);
   const executor = fullRefund ? financialStripe(stripe, supabaseAdmin, "customer_cancel", fullRefund.prior) : settlement;
   const transfers: string[] = [], refunds: string[] = [];
-  // Preserve compensation-before-refund ordering using the same reserved entries.
+  // Preserve legacy order on retries. New transfers belong to the release worker.
   for (const entry of [...plan.filter(e => e.kind === "transfer"), ...plan.filter(e => e.kind === "refund")]) {
+    if (cancellation36 && entry.kind === "transfer") continue;
     const receipt = entry.kind === "transfer"
       ? await settlement.transfer(entry.params as Stripe.TransferCreateParams)
       : await executor.refund(entry.params as Stripe.RefundCreateParams);
@@ -478,6 +485,15 @@ export async function POST(request: NextRequest) {
 
    if (serviceRequest.status === "cancelled") {
   if (!previousResolution) throw new FinancialGuardError("La cancelación histórica requiere conciliación explícita.");
+  const held = previousResolution.decision?.cancellation36;
+  if (held) {
+    if (held.professional === 0 && previousResolution.state !== "settled")
+      await settleJobResolution(supabaseAdmin, requestId, "customer_cancel");
+    return NextResponse.json({ success: true, alreadyCancelled: true, requestId,
+      customerRefundAmount: held.refund, providerAwardAmount: held.professional,
+      relydoCancellationAmount: held.platform,
+      compensationPending: held.professional > 0 && previousResolution.state !== "settled" });
+  }
   const { data: settled, error: settleError } = await supabaseAdmin.rpc("settle_job_financial_resolution", {
     p_request_id: requestId, p_owner: "customer_cancel",
   });
@@ -601,6 +617,7 @@ export async function POST(request: NextRequest) {
           );
         }
 
+        await settleJobResolution(supabaseAdmin, requestId, "customer_cancel");
         return NextResponse.json({
           success: true,
           requestId,
@@ -1003,6 +1020,7 @@ export async function POST(request: NextRequest) {
         }
       }
 
+      await settleJobResolution(supabaseAdmin, requestId, "customer_cancel");
       return NextResponse.json({
         success: true,
         requestId,
@@ -1394,7 +1412,18 @@ export async function POST(request: NextRequest) {
           metadata: { ...metadata, customer_refund_amount: customerRefundAmount.toFixed(2), payment_type: "customer_cancellation_refund" } } : null,
       }];
     }
-    const effects = await executeCancellationPlan(requestId, sources, previousRefunded);
+    const projection = previousResolution && !previousResolution.decision.cancellation36 ? undefined : {
+      expectedRefunds: Object.fromEntries(sources.filter(item => item.transfer).map(item => {
+        const source = reassignmentSources.find(row => row.stripe_payment_intent_id === item.paymentIntentId);
+        const prior = esPagoReasignado ? source?.refundedAmount : previouslyReturned;
+        if (prior === undefined) throw new FinancialGuardError("Falta el saldo previo de la fuente.");
+        return [item.paymentIntentId, cents(prior) + Number(item.refund?.amount ?? 0)];
+      })),
+      payment: payment.id, reassignment: paymentReassignment?.id ?? null,
+      stage: serviceRequest.job_stage || "contracted", percent: penaltyPercent, penalty: penaltyAmount,
+      professional: providerAwardAmount, platform: relydoCancellationAmount, refund: customerRefundAmount
+    };
+    const effects = await executeCancellationPlan(requestId, sources, previousRefunded, undefined, projection);
     const stripeTransferIds = effects.transfers, stripeRefundIds = effects.refunds;
     const stripeTransferId = stripeTransferIds[0] || null, stripeRefundId = stripeRefundIds[0] || null;
     const refundStatus = stripeRefundIds.length ? "succeeded" : null;
@@ -1427,64 +1456,39 @@ export async function POST(request: NextRequest) {
     // 12. GUARDAR RESULTADO ECONÓMICO
     // ======================================================
 
-    const now = new Date().toISOString();
+    // New projections are committed by cancel_job itself. Preserve pre-policy recovery.
+    if (!projection) {
+      const now = new Date().toISOString();
 
-    const { error: updatePaymentError } =
-      await supabaseAdmin
-        .from("payments")
-        .update({
-          status: "cancelled",
-          refunded_amount:
-            customerRefundAmount,
-          cancellation_stage:
-            serviceRequest.job_stage ||
-            "contracted",
-          cancellation_penalty_percent:
-            penaltyPercent,
-          cancellation_penalty_amount:
-            penaltyAmount,
-          cancellation_provider_amount:
-            providerAwardAmount,
-          cancellation_platform_amount:
-            relydoCancellationAmount,
-          cancellation_processed_at:
-            now,
-          updated_at: now,
-        })
-        .eq("id", payment.id);
+      const { error: updatePaymentError } =
+        await supabaseAdmin
+          .from("payments")
+          .update({
+            status: "cancelled",
+            refunded_amount:
+              customerRefundAmount,
+            cancellation_stage:
+              serviceRequest.job_stage ||
+              "contracted",
+            cancellation_penalty_percent:
+              penaltyPercent,
+            cancellation_penalty_amount:
+              penaltyAmount,
+            cancellation_provider_amount:
+              providerAwardAmount,
+            cancellation_platform_amount:
+              relydoCancellationAmount,
+            cancellation_processed_at:
+              now,
+            updated_at: now,
+          })
+          .eq("id", payment.id);
 
-    if (updatePaymentError) {
-      return NextResponse.json(
-        {
-          error:
-            "La solicitud ya quedó cancelada y Stripe procesó la distribución, pero RELYDO no pudo actualizar payments. No repitas manualmente la operación.",
-          requestCancelled: true,
-          stripeTransferId,
-          stripeTransferIds,
-          stripeRefundId,
-          stripeRefundIds,
-        },
-        { status: 500 }
-      );
-    }
-
-    if (paymentReassignment) {
-      const {
-        error:
-          updateReassignmentError,
-      } = await supabaseAdmin
-        .from("payment_reassignments")
-        .update({
-          status: "cancelled",
-          updated_at: now,
-        })
-        .eq("id", paymentReassignment.id);
-
-      if (updateReassignmentError) {
+      if (updatePaymentError) {
         return NextResponse.json(
           {
             error:
-              "La solicitud, Stripe y el pago ya quedaron resueltos, pero RELYDO no pudo cerrar la reasignación. No repitas manualmente la operación.",
+              "La solicitud ya quedó cancelada y Stripe procesó la distribución, pero RELYDO no pudo actualizar payments. No repitas manualmente la operación.",
             requestCancelled: true,
             stripeTransferId,
             stripeTransferIds,
@@ -1494,7 +1498,38 @@ export async function POST(request: NextRequest) {
           { status: 500 }
         );
       }
+
+      if (paymentReassignment) {
+        const {
+          error:
+            updateReassignmentError,
+        } = await supabaseAdmin
+          .from("payment_reassignments")
+          .update({
+            status: "cancelled",
+            updated_at: now,
+          })
+          .eq("id", paymentReassignment.id);
+
+        if (updateReassignmentError) {
+          return NextResponse.json(
+            {
+              error:
+                "La solicitud, Stripe y el pago ya quedaron resueltos, pero RELYDO no pudo cerrar la reasignación. No repitas manualmente la operación.",
+              requestCancelled: true,
+              stripeTransferId,
+              stripeTransferIds,
+              stripeRefundId,
+              stripeRefundIds,
+            },
+            { status: 500 }
+          );
+        }
+      }
+
     }
+    const compensationPending = Boolean(projection && providerAwardAmount > 0);
+    if (!compensationPending) await settleJobResolution(supabaseAdmin, requestId, "customer_cancel");
 
     if (
       serviceRequest.preferred_provider_id
@@ -1555,6 +1590,7 @@ export async function POST(request: NextRequest) {
       stripeTransferIds,
       stripeRefundId,
       stripeRefundIds,
+      compensationPending,
       refundStatus,
     });
   } catch (error) {

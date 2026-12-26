@@ -1,4 +1,4 @@
-import { financialPlan, financialStripe, reserveJobResolution, readJobResolution, FinancialGuardError, assertChangeOrderChargeReleasable } from "../../../lib/jobFinancialGuard";
+import { settleJobResolution, financialPlan, financialStripe, reserveJobResolution, readJobResolution, FinancialGuardError, assertChangeOrderChargeReleasable } from "../../../lib/jobFinancialGuard";
 import { NextRequest, NextResponse } from "next/server";
 import { awardCustomerReferral, retryCustomerReferralAwards } from "../../../lib/customerReferralAwards";
 import Stripe from "stripe";
@@ -109,6 +109,44 @@ function consistentBase(p: ReleaseBase) {
   }
   return ["paid", "ready_for_payout"].includes(p.status) &&
     p.released_at == null && p.stripe_transfer_id == null;
+}
+
+// The database owns the deadline. Never substitute the ordinary provider net.
+async function releaseCompensation(requestId: string, expectedProviderId: string | null) {
+  const { data, error } = await supabaseAdmin.rpc("due_cancelled_compensations", { p_id: requestId });
+  if (error || data?.length !== 1 || data[0].request_id !== requestId)
+    throw new FinancialGuardError("Compensacion no disponible o retenida.");
+  const resolution = await readJobResolution(supabaseAdmin, requestId, "customer_cancel");
+  const frozen = resolution?.decision?.cancellation36;
+  if (!frozen) throw new FinancialGuardError("Falta el plan de compensacion.");
+  const executor = financialStripe(stripe, supabaseAdmin, "customer_cancel");
+  const ids: string[] = [];
+  for (const step of data[0].instructions) {
+    if (step.kind !== "transfer") continue;
+    if (expectedProviderId && step.params.metadata.professional_id !== expectedProviderId)
+      throw new FinancialGuardError("Profesional incorrecto.");
+    const charge = await stripe.charges.retrieve(step.chargeId);
+    const refunds = await stripe.refunds.list({charge: step.chargeId, limit: 100});
+    const returned = refunds.data.reduce((sum, item) => sum + item.amount, 0);
+    const confirmedRefunds = resolution.receipts.filter((receipt: { kind: string; charge_id: string }) =>
+      receipt.kind === "refund" && receipt.charge_id === step.chargeId);
+    if (returned !== frozen.expectedRefunds?.[step.source.paymentIntentId] ||
+        confirmedRefunds.some((receipt: {id: string; amount: number}) =>
+          !refunds.data.some(item => item.id === receipt.id && item.amount === receipt.amount)) ||
+        charge.id !== step.chargeId || charge.paid !== true || charge.captured !== true ||
+        charge.disputed !== false || charge.refunded !== false || charge.currency !== step.currency ||
+        charge.payment_intent !== step.source.paymentIntentId || refunds.has_more ||
+        refunds.data.some(item => item.status !== "succeeded" || item.currency !== step.currency) ||
+        !Number.isSafeInteger(charge.amount_captured) || returned !== charge.amount_refunded ||
+        charge.amount_captured - returned < step.params.amount)
+      throw new FinancialGuardError("El cargo necesita conciliacion antes de liberar la compensacion.");
+    const account = await stripe.accounts.retrieve(step.destination);
+    if (account.capabilities?.transfers !== "active")
+      throw new FinancialGuardError("Transferencias no disponibles.");
+    ids.push((await executor.transfer(step.params)).id);
+  }
+  await settleJobResolution(supabaseAdmin, requestId, "customer_cancel");
+  return ids;
 }
 
 async function procesarLiberacion({
@@ -938,6 +976,15 @@ export async function POST(
       );
     }
 
+    const { data: due, error: dueError } = await supabaseAdmin.rpc("due_cancelled_compensations", { p_id: requestId });
+    if (dueError || !Array.isArray(due)) throw new FinancialGuardError("No se pudo verificar la retencion.");
+    if (due.length) {
+      if (!due[0].instructions.some((e: {kind:string}) => e.kind === "transfer") ||
+          due[0].instructions.some((e: {kind:string,params:Stripe.TransferCreateParams}) =>
+            e.kind === "transfer" && e.params.metadata?.professional_id !== user.id)) return unauthorized();
+      const stripeTransferIds = await releaseCompensation(requestId, user.id);
+      return NextResponse.json({ success: true, requestId, stripeTransferIds });
+    }
     const resultado =
       await procesarLiberacion({
         requestId,
@@ -1172,13 +1219,23 @@ export async function GET(
       }
     }
 
+    const { data: pending, error: pendingError } = await supabaseAdmin.rpc("due_cancelled_compensations", { p_id: null });
+    if (pendingError || !Array.isArray(pending)) throw new FinancialGuardError("No se pudo verificar la cola de compensaciones.");
+    for (const { request_id: requestId } of pending) {
+      try {
+        await releaseCompensation(requestId, null);
+        resultados.push({ requestId, success: true, message: "Cancelacion conciliada." });
+      } catch {
+        resultados.push({ requestId, success: false, message: "Cancelacion pendiente de conciliacion." });
+      }
+    }
     const failed = resultados.filter(result => !result.success).length;
     return NextResponse.json({
       success: failed === 0,
       failed,
       succeeded: resultados.length - failed,
       checked:
-        requestIds.length,
+        resultados.length,
       pendingOriginalPayments,
       pendingChangeOrders,
       results: resultados,
