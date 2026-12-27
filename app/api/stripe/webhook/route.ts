@@ -10,6 +10,76 @@ export const runtime = "nodejs";
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
 
+// The two destinations share a Stripe sandbox. A signature authenticates
+// Stripe, not ownership of an order. Require local evidence before dispatch.
+async function ownsEvent(event: Stripe.Event) {
+  const db = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SECRET_KEY!, {
+    auth: { persistSession: false, autoRefreshToken: false }
+  });
+  if (event.type === "charge.refunded" || event.type.startsWith("charge.dispute.")) {
+    const ref = (event.data.object as Stripe.Dispute).charge;
+    const charge = event.type === "charge.refunded" ? event.data.object as Stripe.Charge :
+      await stripe.charges.retrieve(typeof ref === "string" ? ref : ref.id);
+    const pi = charge.payment_intent;
+    if (!pi) return false;
+    const intent = typeof pi === "string" ? await stripe.paymentIntents.retrieve(pi) : pi;
+    const m = intent.metadata;
+    if (m.payment_type !== "provider_verification" || !m.screening_id || !m.provider_id) return false;
+    const { data, error } = await db.from("provider_screenings").select("stripe_session_id,stripe_payment_intent_id")
+      .eq("id", m.screening_id).eq("provider_id", m.provider_id).maybeSingle();
+    if (error) throw error;
+    if (!data) return false;
+    if (data.stripe_payment_intent_id) return data.stripe_payment_intent_id === intent.id;
+    if (!data.stripe_session_id) throw new Error("Awaiting session");
+    const session = await stripe.checkout.sessions.retrieve(data.stripe_session_id);
+    return (typeof session.payment_intent === "string" ? session.payment_intent : session.payment_intent?.id) === intent.id;
+  }
+  const web = event.type.startsWith("checkout.session.");
+  if (!web && !event.type.startsWith("payment_intent.")) return false;
+  const object = event.data.object as Stripe.Checkout.Session | Stripe.PaymentIntent;
+  const m = object.metadata;
+  if (!m) return false;
+  if (web) {
+    const target = (object as Stripe.Checkout.Session).success_url;
+    if (!target) return false;
+    const url = new URL(target);
+    if (url.protocol === "https:" || url.protocol === "http:") {
+      const configured = process.env.RELYDO_BASE_URL || process.env.NEXT_PUBLIC_APP_URL ||
+        (process.env.VERCEL_PROJECT_PRODUCTION_URL ? "https://" + process.env.VERCEL_PROJECT_PRODUCTION_URL : "");
+      const local = new URL(configured).origin;
+      const production = (origin: string) => ["https://www.relydo.co", "https://relydo.co"].includes(origin);
+      if (url.origin !== local && !(production(url.origin) && production(local))) return false;
+    }
+  }
+  if (m.payment_type === "provider_verification" && web) {
+    const { data, error } = await db.from("provider_screenings").select("stripe_session_id")
+      .eq("id", m.screening_id).eq("provider_id", m.provider_id).maybeSingle();
+    if (error) throw error;
+    if (data && !data.stripe_session_id) throw new Error("Awaiting session");
+    return data?.stripe_session_id === object.id;
+  }
+  if (m.payment_type === "change_order") {
+    const { data, error } = await db.from("change_orders").select("stripe_checkout_session_id,stripe_payment_intent_id")
+      .eq("id", m.change_order_id).eq("request_id", m.request_id)
+      .eq("customer_id", m.customer_id).eq("provider_id", m.provider_id).maybeSingle();
+    if (error) throw error;
+    if (!data) return false;
+    const ref = web ? data.stripe_checkout_session_id : data.stripe_payment_intent_id;
+    if (!ref && !web && m.payment_flow !== "payment_sheet") return false;
+    if (!ref) throw new Error("Awaiting payment reference");
+    return ref === object.id;
+  }
+  if (m.payment_type !== "initial_job" && m.payment_type !== "replacement_job_additional") return false;
+  if (!m.request_id || !m.customer_id || !m.offer_id || !m.professional_id) return false;
+  const job = await db.from("service_requests").select("id").eq("id", m.request_id).eq("customer_id", m.customer_id).maybeSingle();
+  if (job.error) throw job.error;
+  if (!job.data) return false;
+  const offer = await db.from("offers").select("id").eq("id", m.offer_id)
+    .eq("request_id", m.request_id).eq("professional_id", m.professional_id).maybeSingle();
+  if (offer.error) throw offer.error;
+  return !!offer.data;
+}
+
 export async function POST(request: NextRequest) {
   const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
 
@@ -43,6 +113,12 @@ export async function POST(request: NextRequest) {
       { error: "Invalid Stripe signature." },
       { status: 400 }
     );
+  }
+
+  try {
+    if (!(await ownsEvent(event))) return NextResponse.json({ received: true, ignored: true });
+  } catch {
+    return NextResponse.json({ error: "Ownership unavailable; retry required." }, { status: 503 });
   }
 
   if (event.type === "charge.refunded" || event.type === "charge.dispute.created" || event.type === "charge.dispute.updated" || event.type === "charge.dispute.closed") {
@@ -184,7 +260,7 @@ export async function POST(request: NextRequest) {
       body: JSON.stringify(basePaymentIntentId
         ? { paymentIntentId: basePaymentIntentId }
         : { sessionId: session.id }),
-      cache: "no-store",
+      cache: "no-store", redirect: "error",
     });
   } catch {
     return NextResponse.json({ error: "Payment finalization unavailable; Stripe should retry this webhook." }, { status: 500 });
