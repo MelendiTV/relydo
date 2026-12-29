@@ -793,6 +793,9 @@ async function procesarLiberacion({
         }
       }
     }
+    // Require every durable receipt before paid_out, even without a referral.
+    await settleJobResolution(supabaseAdmin, requestId, "automatic_release");
+
     const { error: releaseSaveError } = await supabaseAdmin.from("payments").update({
       released_at: payment.released_at || new Date().toISOString(), stripe_transfer_id: originalTransferId || null,
       last_release_error: null, status: "paid_out", updated_at: new Date().toISOString(),

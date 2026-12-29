@@ -280,6 +280,18 @@ test('P07 missing credit restoration permission blocks provider refund before re
  assert.equal(f.state.writes.length+f.state.refunds.length+f.state.transfers.length,0);
 });
 
+test('P07-05: ordinary settlement must succeed before paid_out and resumes without another transfer',async()=>{
+ await setupJob();const f=endpoint();const rpc=f.db.rpc;
+ f.db.rpc=async(name,args)=>name==='settle_job_financial_resolution'?{error:{message:'interrupted'}}:rpc(name,args);
+ assert.equal((await f.run()).status,409);
+ assert.notEqual(f.state.rows.payments[0].status,'paid_out');
+ assert.equal(f.state.transfers.length,1);
+ f.db.rpc=rpc;
+ assert.equal((await f.run()).status,200);
+ assert.equal((await resolution()).state,'settled');
+ assert.equal(f.state.rows.payments[0].status,'paid_out');
+ assert.equal(f.state.transfers.length,1);
+});
 test('caller release -> helper -> SQL reserves full base plan and creates exactly one simulated transfer',async()=>{
  await setupJob();const f=endpoint();const result=await f.run();assert.equal(result.status,200,JSON.stringify(result));
  const r=await resolution();assert.equal(r.owner,'automatic_release');assert.equal(r.plan.length,1);
@@ -298,7 +310,7 @@ test('caller release recovers missing receipt before repeating the exact planned
 });
 test('caller release includes a paid CO with its own PI and charge; retry retains released CO',async()=>{
  await paid();const f=endpoint();assert.equal((await f.run()).status,200);
- const p=(await resolution()).plan;assert.equal(p.length,2);const e=p.find(e=>e.source.changeOrderId===co);
+ assert.equal((await resolution()).state,'settled');const p=(await resolution()).plan;assert.equal(p.length,2);const e=p.find(e=>e.source.changeOrderId===co);
  assert.equal(e.source.paymentIntentId,'pi_fake');assert.equal(e.chargeId,'ch_fake');assert.equal(e.params.amount,1800);
  assert.equal((await f.run()).status,200);assert.equal(f.state.transfers.length,2);assert.equal((await steps()).length,2);
 });
