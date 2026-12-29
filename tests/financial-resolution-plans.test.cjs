@@ -197,3 +197,35 @@ for(const hasCo of [false,true])test('H9: base-only plan closes, existing CO='+h
  const p=await openPlan();for(const e of p)await confirm(e);assert.equal((await adminClose()).closed,true);
  if(hasCo)await unprojected();else assert.equal((await pg.query('select count(*)::int n from public.change_orders')).rows[0].n,0);
 });
+
+for (const mode of ['empty match','recovery','conflict','stalled','offline']) {
+ test('P07-04 transfer pagination: '+mode,async()=>{
+  await paid();
+  const f=fakeClient({saveFails:mode==='recovery'});
+  const plan=await helperModule.exports.financialPlan(f.stripe,[{key:'base',paymentIntentId:'pi_fake',transfer:params()}]);
+  await reserveJobResolution(f.db,job,'automatic_release',{plan},f.stripe);
+  if(mode==='recovery'){
+   await assert.rejects(f.run.transfer(params()),/requiere revisión/); assert.equal(f.creates,1);
+   f.setSaveFails(false);
+  }
+  const first=Array.from({length:100},(_,i)=>({id:'tr_other_'+i,source_transaction:'ch_other'}));
+  let pages=0;
+  f.stripe.transfers.list=async opts=>{
+   pages++;
+   assert.equal(opts.limit,100);
+   if(pages===1||mode==='stalled')return {data:first,has_more:true};
+   assert.equal(opts.starting_after,'tr_other_99');
+   if(mode==='offline')throw Error('offline');
+   return {has_more:false,data:mode==='conflict'?[{id:'tr_old',source_transaction:'ch_fake',metadata:{}}]:f.transfers};
+  };
+  if(['conflict','stalled','offline'].includes(mode)){
+   await assert.rejects(f.run.transfer(params()),/conciliar|lista completa|offline/);
+   assert.equal(f.creates,0);
+  }else{
+   assert.equal((await f.run.transfer(params())).id,'tr_new');
+   assert.equal((await f.run.transfer(params())).id,'tr_new');
+   assert.equal(f.creates,1);
+  }
+  assert.equal(pages,2);
+ });
+}

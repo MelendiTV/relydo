@@ -98,6 +98,32 @@ export function applyFinancialJobUpdate(db: SupabaseClient, requestId: string, o
  * A second route cannot take ownership, even after a claim has been closed.
  */
 type PriorRefund = {charge:string; id:string; amount:number};
+async function transfersForCharge(stripe: Stripe, chargeId: string, group: string | null | undefined) {
+  const data: Stripe.Transfer[] = [];
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  for (;;) {
+    const page: Stripe.ApiList<Stripe.Transfer> = await stripe.transfers.list({
+      limit: 100,
+      ...(group ? { transfer_group: group } : {}),
+      ...(cursor ? { starting_after: cursor } : {}),
+    });
+    for (const transfer of page.data) {
+      const source = transfer.source_transaction;
+      if ((typeof source === "string" ? source : source?.id) === chargeId) {
+        data.push({ ...transfer, source_transaction: chargeId });
+      }
+    }
+    // A later page may contain a conflicting transfer for the same charge.
+    if (page.has_more === false) return { data, has_more: false };
+    cursor = page.data.at(-1)?.id;
+    if (page.has_more !== true || !cursor || cursors.has(cursor)) {
+      throw new FinancialGuardError("No se pudo verificar la lista completa de transferencias.");
+    }
+    cursors.add(cursor);
+  }
+}
+
 export function financialStripe(stripe: Stripe, db: SupabaseClient, owner: string, prior: PriorRefund[] = []) {
   async function execute(kind: "transfer" | "refund", params: Stripe.TransferCreateParams | Stripe.RefundCreateParams, readOnly = false) {
     const requestId = String((params.metadata && params.metadata.request_id) || "");
@@ -140,7 +166,7 @@ export function financialStripe(stripe: Stripe, db: SupabaseClient, owner: strin
       ? (params as Stripe.TransferCreateParams).transfer_group || (await stripe.charges.retrieve(chargeId)).transfer_group
       : null;
     const existing = kind === "transfer"
-      ? await stripe.transfers.list({ ...(transferGroup ? { transfer_group: transferGroup } : {}), limit: 100 })
+      ? await transfersForCharge(stripe, chargeId, transferGroup)
       : await stripe.refunds.list({ charge: chargeId, limit: 100 });
     if (existing.has_more) throw new FinancialGuardError("Hay más movimientos que revisar antes de continuar.");
     const verified = owner === "customer_cancel" && kind === "refund" ? prior.filter(p=>p.charge===chargeId) : [];
