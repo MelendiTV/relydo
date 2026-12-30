@@ -107,19 +107,7 @@ export async function sendRelydoNotification(
     };
   }
 
-  const result: RelydoNotificationResult = {
-    internalNotificationSaved: false,
-
-    pushDevices: 0,
-    pushSent: 0,
-    pushFailed: 0,
-    pushRemoved: 0,
-
-    mobilePushDevices: 0,
-    mobilePushSent: 0,
-    mobilePushFailed: 0,
-    mobilePushRemoved: 0,
-  };
+  const result = emptyResult();
 
   /*
     ============================================================
@@ -275,6 +263,40 @@ export async function sendRelydoNotification(
   result.internalNotificationSaved =
     true;
 
+  return deliverPush(input, result, userId, title, message, useEnglish, requestId, notificationUrl);
+}
+
+function emptyResult(): RelydoNotificationResult {
+  const result: RelydoNotificationResult = {
+    internalNotificationSaved: false,
+
+    pushDevices: 0,
+    pushSent: 0,
+    pushFailed: 0,
+    pushRemoved: 0,
+
+    mobilePushDevices: 0,
+    mobilePushSent: 0,
+    mobilePushFailed: 0,
+    mobilePushRemoved: 0,
+  };
+
+  return result;
+}
+
+// The offer trigger already owns the inbox row. Never insert a second one.
+export function sendOfferPush(userId: string, requestId: string, offerId: string, message: string) {
+  const title = "💰 Nuevo presupuesto recibido";
+  return deliverPush({ userId, requestId, title, message, type: "new_offer_received" },
+    emptyResult(), userId, title, message, false, requestId,
+    `/mis-solicitudes/${requestId}`, `offer-${offerId}`);
+}
+
+async function deliverPush(
+  input: RelydoNotificationInput, result: RelydoNotificationResult,
+  userId: string, title: string, message: string, useEnglish: boolean,
+  requestId: string | null, notificationUrl: string, offerTag?: string
+): Promise<RelydoNotificationResult> {
   /*
     ============================================================
     4. WEB PUSH / PWA
@@ -341,6 +363,7 @@ export async function sendRelydoNotification(
                 : "Tienes una nueva notificación."
             ),
 
+          ...(offerTag ? { tag: offerTag } : {}),
           url:
             notificationUrl,
 
@@ -480,6 +503,7 @@ export async function sendRelydoNotification(
     return result;
   }
 
+  const seenTokens = new Set<string>();
   const validMobileTokens =
     (
       mobileTokens || []
@@ -492,7 +516,11 @@ export async function sendRelydoNotification(
         isExpoPushToken(
           mobileToken.expo_push_token
         )
-    );
+    ).filter(({ expo_push_token }) => {
+      if (seenTokens.has(expo_push_token)) return false;
+      seenTokens.add(expo_push_token);
+      return true;
+    });
 
   result.mobilePushDevices =
     validMobileTokens.length;
@@ -512,6 +540,7 @@ export async function sendRelydoNotification(
         to:
           mobileToken.expo_push_token,
 
+        ...(offerTag ? { collapseId: offerTag, tag: offerTag } : {}),
         sound:
           "default",
 

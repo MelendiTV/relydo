@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
-import webpush from "web-push";
+import { sendOfferPush } from "../../../lib/serverNotifications";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,24 +15,6 @@ const supabaseAdmin = createClient(
     },
   }
 );
-
-const vapidSubject = process.env.VAPID_SUBJECT;
-const vapidPublicKey =
-  process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY;
-const vapidPrivateKey =
-  process.env.VAPID_PRIVATE_KEY;
-
-if (
-  vapidSubject &&
-  vapidPublicKey &&
-  vapidPrivateKey
-) {
-  webpush.setVapidDetails(
-    vapidSubject,
-    vapidPublicKey,
-    vapidPrivateKey
-  );
-}
 
 type Body = {
   offerId?: string;
@@ -78,22 +60,6 @@ export async function POST(
   request: NextRequest
 ) {
   try {
-    if (
-      !vapidSubject ||
-      !vapidPublicKey ||
-      !vapidPrivateKey
-    ) {
-      return NextResponse.json(
-        {
-          error:
-            "Las claves VAPID no están configuradas.",
-        },
-        {
-          status: 500,
-        }
-      );
-    }
-
     /*
       1. VALIDAR JWT
     */
@@ -367,160 +333,23 @@ export async function POST(
       });
     }
 
-    /*
-      7. BUSCAR TODOS LOS DISPOSITIVOS
-         PUSH DEL CLIENTE
-    */
-
-    const {
-      data: subscriptions,
-      error: subscriptionsError,
-    } = await supabaseAdmin
-      .from("push_subscriptions")
-      .select(`
-        id,
-        endpoint,
-        p256dh,
-        auth
-      `)
-      .eq(
-        "user_id",
-        trabajo.customer_id
-      );
-
-    if (subscriptionsError) {
-      return NextResponse.json(
-        {
-          error:
-            subscriptionsError.message,
-        },
-        {
-          status: 500,
-        }
-      );
-    }
-
-    if (
-      !subscriptions ||
-      subscriptions.length === 0
-    ) {
-      return NextResponse.json({
-        success: true,
-        devices: 0,
-        sent: 0,
-        message:
-          "El cliente todavía no tiene Push activado.",
-      });
-    }
-
-    /*
-      8. CREAR PUSH
-    */
-
-    const precio = Number(
-      oferta.price || 0
-    ).toFixed(2);
-
-    const payload =
-      JSON.stringify({
-        title:
-          "💰 Nuevo presupuesto recibido",
-
-        body:
-          `${trabajo.title} · Oferta de $${precio}`,
-
-        url:
-          `/mis-solicitudes/${trabajo.id}`,
-      });
-
-    /*
-      9. ENVIAR A TODOS LOS DISPOSITIVOS
-         DEL CLIENTE
-    */
-
-    let enviados = 0;
-    let fallidos = 0;
-    let eliminados = 0;
-
-    for (
-      const subscription
-      of subscriptions
-    ) {
-      try {
-        await webpush.sendNotification(
-          {
-            endpoint:
-              subscription.endpoint,
-
-            keys: {
-              p256dh:
-                subscription.p256dh,
-
-              auth:
-                subscription.auth,
-            },
-          },
-          payload
-        );
-
-        enviados += 1;
-      } catch (error: unknown) {
-        fallidos += 1;
-
-        const pushError =
-          error as {
-            statusCode?: number;
-            message?: string;
-          };
-
-        console.error(
-          "Error Push nuevo presupuesto:",
-          pushError
-        );
-
-        /*
-          404 / 410:
-          la suscripción ya no existe.
-        */
-
-        if (
-          pushError.statusCode ===
-            404 ||
-          pushError.statusCode ===
-            410
-        ) {
-          const {
-            error: deleteError,
-          } = await supabaseAdmin
-            .from(
-              "push_subscriptions"
-            )
-            .delete()
-            .eq(
-              "id",
-              subscription.id
-            );
-
-          if (!deleteError) {
-            eliminados += 1;
-          }
-        }
-      }
-    }
-
+    const price = Number(oferta.price || 0).toFixed(2);
+    const push = await sendOfferPush(
+      trabajo.customer_id, trabajo.id, oferta.id,
+      `${trabajo.title} · Oferta de $${price}`
+    );
+    const failed = Boolean(push.error || push.mobileError || push.pushFailed || push.mobilePushFailed);
     return NextResponse.json({
-      success: true,
-      customerId:
-        trabajo.customer_id,
-      devices:
-        subscriptions.length,
-      sent:
-        enviados,
-      failed:
-        fallidos,
-      removed:
-        eliminados,
-    });
+      success: !failed,
+      customerId: trabajo.customer_id,
+      devices: push.pushDevices,
+      sent: push.pushSent,
+      failed: push.pushFailed,
+      removed: push.pushRemoved,
+      mobileDevices: push.mobilePushDevices,
+      mobileAccepted: push.mobilePushSent,
+      mobileFailed: push.mobilePushFailed,
+    }, { status: failed && !push.pushSent && !push.mobilePushSent ? 502 : 200 });
   } catch (error) {
     console.error(
       "Error general Push nuevo presupuesto:",
